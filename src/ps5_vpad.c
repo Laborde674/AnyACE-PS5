@@ -889,13 +889,20 @@ static void send_frame(int slot, const pad_state *st)
             static long last_motion_log = 0;
             long now = now_ms();
 
-            for (i = 0; i < 3; i++) {
-                d.acceleration[i] =
-                    st->accel[i] / 4096.0f;
+            /* Switch 2 to Sony motion coordinates. */
+            d.acceleration[0] =
+                st->accel[0] / 4096.0f;
+            d.acceleration[1] =
+                st->accel[2] / 4096.0f;
+            d.acceleration[2] =
+                -st->accel[1] / 4096.0f;
 
-                d.angularVelocity[i] =
-                    st->gyro[i] / 16.384f * DEG_TO_RAD;
-            }
+            d.angularVelocity[0] =
+                st->gyro[0] / 16.384f * DEG_TO_RAD;
+            d.angularVelocity[1] =
+                st->gyro[2] / 16.384f * DEG_TO_RAD;
+            d.angularVelocity[2] =
+                -st->gyro[1] / 16.384f * DEG_TO_RAD;
 
             if (now - last_motion_log >= 1000) {
                 last_motion_log = now;
