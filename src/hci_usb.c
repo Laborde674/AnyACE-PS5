@@ -734,6 +734,47 @@ static int scan_discover(usb_ctx *c, int connect)
     }
 }
 
+/* Read-only capability diagnostics; bounded waits and opcode matching. */
+static int capability_probe(usb_ctx *c)
+{
+    const unsigned ops[] = {0x2003, 0x201c, 0x1002, 0x2002};
+    unsigned char ev[HCI_PKT_MAX];
+    unsigned i;
+    int successes = 0;
+    for (i = 0; i < sizeof ops / sizeof ops[0] && !c->dead; i++) {
+        int attempt, matched = 0;
+        for (attempt = 0; attempt < 3 && !matched && !c->dead; attempt++) {
+            long end;
+            int n;
+            keep_reads_pending(c);
+            log_line("BT10E1: opcode=%04x attempt=%d", ops[i], attempt+1);
+            if (!op_cmd(c, ops[i], NULL, 0)) break;
+            end = now_ms()+1500;
+            while (now_ms()<end && !c->dead && !matched) {
+                reap(c);
+                while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                    int j;
+                    if (n<6 || ev[0]!=0x0e || le16(ev+3)!=ops[i]) continue;
+                    log_line("BT10E1: opcode=%04x status=%u length=%d",ops[i],(unsigned)ev[5],n);
+                    for (j=0;j<n;j+=16) {
+                        char hex[49];
+                        int k, count=n-j<16?n-j:16;
+                        for(k=0;k<count;k++) snprintf(hex+3*k,4,"%02x ",ev[j+k]);
+                        log_line("BT10E1: opcode=%04x offset=%d %s",ops[i],j,hex);
+                    }
+                    matched=1;
+                    if (!ev[5]) successes++;
+                    break;
+                }
+                keep_reads_pending(c); usleep(1000);
+            }
+        }
+        if (!matched) log_line("BT10E1: opcode=%04x completion missing",ops[i]);
+    }
+    log_line("BT10E1: successful commands=%d/4",successes);
+    return successes==4;
+}
+
 /* 10C: bounded read-only HCI command test; no host stack or ACL writes. */
 int hci_usb_probe(int function, int route)
 {
@@ -744,7 +785,7 @@ int hci_usb_probe(int function, int route)
     hci_function f[HCI_FUNCTIONS_MAX];
     unsigned char cfg[1024], ev[HCI_PKT_MAX];
     int i, n, initialized = 0, result = 0, attempt;
-    if (function != 0 || (route != 1 && route != 2 && route != 3)) return 0;
+    if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4)) return 0;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
     if (c->fd < 0) return 0;
@@ -784,7 +825,8 @@ int hci_usb_probe(int function, int route)
                 if (n >= 6 && ev[0] == 0x0e && ev[3] == 5 && ev[4] == 0x10) {
                     log_line("BT10C: matching completion status=%u length=%d", (unsigned)ev[5], n);
                     result = ev[5] == 0;
-                    if (result && route >= 2) result = scan_discover(c, route == 3);
+                    if (result && route == 4) result = capability_probe(c);
+                    else if (result && route >= 2) result = scan_discover(c, route == 3);
                     goto finish;
                 }
             }
