@@ -670,6 +670,7 @@ static int f5_send(usb_ctx *c,unsigned h,const unsigned char *att,int len)
     put16(p,h&0xfff); put16(p+2,len+4); put16(p+4,len); put16(p+6,4);
     memcpy(p+8,att,(size_t)len); log_line("BT10F6: TX ATT"); f52_log(att,len); return op_acl_send(c,p,len+8);
 }
+static unsigned f63_raw_count;
 static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
 {
     unsigned char p[HCI_PKT_MAX]; int n, have=0, need=0;
@@ -681,7 +682,7 @@ static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
         while((n=ring_get(&c->acl,p,sizeof p))>0) {
             int pb,chunk;
             if(n<4 || (le16(p)&0xfff)!=h) continue;
-            if(f6_verbose) {log_line("BT10F6: target ACL");f52_log(p,n);}
+            if(f6_verbose && (++f63_raw_count<=100 || f63_raw_count%250==0)) {log_line("BT10F6: target ACL");f52_log(p,n);}
             if(le16(p+2)!=(unsigned)(n-4)) {log_line("BT10F6: invalid ACL length");have=need=0;continue;}
             pb=(le16(p)>>12)&3;
             if(pb==1) {
@@ -775,7 +776,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
-    f62_disconnected=0;
+    f62_disconnected=0; f63_raw_count=0;
     put16(mtu+1,f6_mtu);
     log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
@@ -796,7 +797,38 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     if(f6_mask&4) {
         if(f5_exchange(c,handle,rate,sizeof rate,rx,0x13)!=1) return 0;
         log_line("BT10F61: Pro report descriptor configured");
-        if(!f52_subscribe(c,handle,0x0f)) return 0;
+        {
+            const unsigned char find[]={4,0x0f,0,0x0f,0};
+            const unsigned char wr[]={0x12,0x0f,0,1,0};
+            const unsigned char rd[]={0x0a,0x0f,0};
+            n=f5_exchange(c,handle,find,sizeof find,rx,5);
+            if(n!=6 || rx[1]!=1 || le16(rx+2)!=0x0f || le16(rx+4)!=0x2902) return 0;
+            if(!f5_send(c,handle,wr,sizeof wr)) return 0;
+            log_line("BT10F63: subscription sent; capturing immediately, even without ACK");
+            /* No additional ATT request until the write response arrives. */
+            end=now_ms()+1000L*f6_capture;
+            int ack=0, read_pending=0;
+            while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
+                if(n==1 && rx[0]==0x13 && !ack) {
+                    ack=1; log_line("BT10F63: subscription acknowledged");
+                    read_pending=f5_send(c,handle,rd,sizeof rd);
+                } else if(read_pending && rx[0]==0x0b) {
+                    read_pending=0;
+                    if(n==3) log_line("BT10F63: CCCD readback=%04x",le16(rx+1));
+                    else f52_log(rx,n);
+                } else if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0e) {
+                    pro++;
+                    if(pro<=20 || pro%250==0) {
+                        f52_log(rx,n);
+                        if(n>=14) log_line("BT10F63: input counter=%u buttons=%02x %02x %02x LX=%u LY=%u RX=%u RY=%u",rx[3],rx[5],rx[6],rx[7],rx[8]|((rx[9]&15)<<8),(rx[9]>>4)|(rx[10]<<4),rx[11]|((rx[12]&15)<<8),(rx[12]>>4)|(rx[13]<<4));
+                    }
+                } else if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0a) {
+                    common++; if(common<=20 || common%250==0) f52_log(rx,n);
+                } else {other++; if(other<=20) f52_log(rx,n);}
+            }
+            log_line("BT10F63: subscription ACK=%d; notifications pro=%d common=%d other=%d",ack,pro,common,other);
+            return pro+common>0;
+        }
     }
     log_line("BT10F52: Pro input enabled; capturing selected inputs");
     end=now_ms()+1000L*f6_capture;
