@@ -829,12 +829,18 @@ static int scan_discover(usb_ctx *c, int connect)
         memcpy(cp+6,target,6);
         log_line("BT10E: connecting to verified Nintendo target");
 retry_create:
-        log_line("BT10E5: create attempt=%d",retry+1);
+        log_line("BT10F41: create attempt=%d",retry+1);
         if (!op_cmd(c,0x200d,cp,sizeof cp)) return 0;
         end = now_ms()+10000;
         while (now_ms()<end && !c->dead) {
             reap(c);
             while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                if (n>=1) {
+                    char raw[193];
+                    int k, limit=n<64?n:64;
+                    for (k=0;k<limit;k++) snprintf(raw+3*k,4,"%02x ",ev[k]);
+                    log_line("BT10F41: connection event n=%d raw=%s",n,raw);
+                }
                 if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
                     log_line("BT10E: create status=%u",ev[2]);
                     if (ev[2] == 0x0c && !accepted && connect >= 2 && retry < 3) {
