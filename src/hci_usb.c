@@ -653,78 +653,6 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
     return 0;
 }
 
-/* Bounded read-only ATT discovery, default MTU 23. */
-static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi)
-{
-    unsigned start=1;
-    int count=0, found=0, round;
-    const unsigned char uuid[16]={0xd0,0x7f,0xdf,0x09,0x8f,0x11,0x8f,0x82,0xad,0x49,0xfe,0x89,0xbe,0xe9,0x7d,0xab};
-    for (round=0; round<16 && start<=0xffff && !c->dead; round++) {
-        unsigned char req[15], pkt[HCI_PKT_MAX];
-        long end;
-        int got=0, n;
-        put16(req,handle & 0x0fff); put16(req+2,11);
-        put16(req+4,7); put16(req+6,4);
-        req[8]=0x10; put16(req+9,start); put16(req+11,0xffff); put16(req+13,0x2800);
-        log_line("BT10F3: ATT service request start=%04x",start);
-        log_line("BT10F3: TX %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",req[0],req[1],req[2],req[3],req[4],req[5],req[6],req[7],req[8],req[9],req[10],req[11],req[12],req[13],req[14]);
-        if (!op_acl_send(c,req,sizeof req)) break;
-        end=now_ms()+8000;
-        while (now_ms()<end && !c->dead && !got) {
-            reap(c);
-            {
-                unsigned char ev[HCI_PKT_MAX];
-                int en;
-                while ((en=ring_get(&c->events,ev,sizeof ev))>0) {
-                    if (en>=3 && ev[0]==0x13) {
-                        int j;
-                        for (j=0;j<ev[2] && 3+4*j+4<=en;j++) {
-                            unsigned eh=le16(ev+3+4*j)&0xfff;
-                            if (eh==handle || c->completion_trace<24) {
-                                c->completion_trace++;
-                                log_line("BT10F42: HCI completed handle=%04x count=%u target=%d",eh,le16(ev+5+4*j),eh==handle);
-                            }
-                        }
-                    }
-                }
-            }
-            while ((n=ring_get(&c->acl,pkt,sizeof pkt))>0) {
-                int len, size, off;
-                unsigned last=0;
-                if (n>=4 && (le16(pkt)&0xfff)==handle)
-                    log_line("BT10F3: target ACL RX n=%d flags=%04x declared=%u",n,le16(pkt),le16(pkt+2));
-                if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
-                len=le16(pkt+4);
-                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=(unsigned int)(len+4)) continue;
-                log_line("BT10F3: ATT RX opcode=%02x length=%d",pkt[8],len);
-                if (pkt[8]==1 && len==5 && pkt[9]==0x10) {
-                    log_line("BT10F3: ATT error=%02x services=%d Nintendo=%d",pkt[12],count,found);
-                    return pkt[12]==0x0a && found;
-                }
-                if (pkt[8]!=0x11 || len<2) continue;
-                size=pkt[9];
-                if ((size!=6 && size!=20) || len<=2 || (len-2)%size) return 0;
-                for (off=10; off+size<=n; off+=size) {
-                    unsigned first=le16(pkt+off), finish=le16(pkt+off+2);
-                    if (first<start || finish<first || (last && first<=last)) return 0;
-                    last=finish; count++;
-                    log_line("BT10F3: service %04x-%04x UUID bytes=%d",first,finish,size-4);
-                    if (size==20 && !memcmp(pkt+off+4,uuid,16)) {
-                        found=1; *lo=first; *hi=finish; log_line("BT10F44: Nintendo service verified; proceeding directly to characteristics");
-                        return 1;
-                    }
-                }
-                start=last+1; got=1; break;
-            }
-            keep_reads_pending(c); usleep(1000);
-        }
-        if (!got) { log_line("BT10F3: ATT response timeout"); return 0; }
-    }
-    log_line("BT10F3: services=%d Nintendo=%d",count,found);
-    return found && start>0xffff;
-}
-
-
 /* Targeted ATT exchanges; no retry on an outstanding request. */
 static int f5_send(usb_ctx *c,unsigned h,const unsigned char *att,int len)
 {
@@ -765,17 +693,19 @@ static int f5_exchange(usb_ctx *c,unsigned h,const unsigned char *req,int len,un
 }
 static int gatt_probe(usb_ctx *c,unsigned handle)
 {
-    unsigned lo=0,hi=0; unsigned char rx[HCI_PKT_MAX];
+    unsigned char rx[HCI_PKT_MAX];
     const unsigned char mtu[]={2, 185,0};
     const unsigned char desc[]={4,0x0b,0,0x0b,0};
     const unsigned char enable[]={0x12,0x0b,0,1,0};
     int n,count=0; long end;
-    if(!gatt_services(c,handle,&lo,&hi) || lo!=8 || hi!=0x2a) return 0;
+    log_line("BT10F51: using previously verified Nintendo handles; skipping service discovery");
+    log_line("BT10F51: requesting MTU 185");
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
     if(n!=3 || le16(rx+1)<66) {log_line("BT10F5: MTU insufficient or unconfirmed");return 0;}
     log_line("BT10F5: peer MTU=%u",le16(rx+1));
+    log_line("BT10F51: verifying input CCCD 000b");
     n=f5_exchange(c,handle,desc,sizeof desc,rx,5);
-    if(n!=6 || rx[1]!=1 || le16(rx+2)!=0x0b || le16(rx+4)!=0x2902) {log_line("BT10F5: input CCCD not verified");return 0;}
+    if(n!=6 || rx[1]!=1 || le16(rx+2)!=0x0b || le16(rx+4)!=0x2902) {log_line("BT10F51: input CCCD not verified; stop and use discovery build");return 0;}
     log_line("BT10F5: input CCCD 000b verified");
     n=f5_exchange(c,handle,enable,sizeof enable,rx,0x13);
     if(n!=1) return 0;
