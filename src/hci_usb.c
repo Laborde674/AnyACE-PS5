@@ -740,8 +740,8 @@ static int f52_command(usb_ctx *c,unsigned h,const unsigned char *cmd,int len)
     end=now_ms()+1000L*f6_timeout;
     while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
         f52_log(rx,n);
-        if(n>=26 && rx[0]==0x1b && le16(rx+1)==0x1e && rx[18]==cmd[0] && rx[21]==cmd[3]) {
-            log_line("BT10F52: matching command response"); return 1;
+        if(n>=25 && rx[0]==0x1b && le16(rx+1)==0x1e && rx[17]==cmd[0] && rx[18]==1 && rx[19]==1 && rx[20]==cmd[3]) {
+            log_line("BT10F61: matching response command=%02x sub=%02x ACK=%02x",rx[17],rx[20],rx[22]); return 1;
         }
     }
     log_line("BT10F52: command response missing or disconnected"); return 0;
@@ -751,6 +751,10 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     unsigned char rx[HCI_PKT_MAX];
     unsigned char mtu[]={2,0,0};
     const unsigned char cmd1[]={7,0x91,1,1,0,0,0,0};
+    const unsigned char flash[]={2,0x91,1,4,0,8,0,0,0x40,0x7e,0,0,0,0x30,1,0};
+    const unsigned char led[]={9,0x91,1,7,0,8,0,0,1,0,0,0,0,0,0,0};
+    const unsigned char ready[]={0x11,0x91,1,3,0,0,0,0};
+    const unsigned char rate[]={0x12,0x10,0,0x85,0};
     const unsigned char cmd2[]={0x16,0x91,1,1,0,0,0,0};
     const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
@@ -765,11 +769,18 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     if((f6_mask&2) && !f52_subscribe(c,handle,0x1f)) return 0;
     if(f6_mask&8) {
     if(!f52_command(c,handle,cmd1,sizeof cmd1)) return 0;
+    if(!f52_command(c,handle,flash,sizeof flash)) return 0;
     if(!f52_command(c,handle,cmd2,sizeof cmd2)) return 0;
+    if(!f52_command(c,handle,led,sizeof led)) return 0;
     if(!f52_command(c,handle,mask,sizeof mask)) return 0;
+    if(!f52_command(c,handle,ready,sizeof ready)) return 0;
     if(!f52_command(c,handle,features,sizeof features)) return 0;
     }
-    if((f6_mask&4) && !f52_subscribe(c,handle,0x0f)) return 0;
+    if(f6_mask&4) {
+        if(f5_exchange(c,handle,rate,sizeof rate,rx,0x13)!=1) return 0;
+        log_line("BT10F61: Pro report descriptor configured");
+        if(!f52_subscribe(c,handle,0x0f)) return 0;
+    }
     log_line("BT10F52: Pro input enabled; capturing selected inputs");
     end=now_ms()+1000L*f6_capture;
     while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
