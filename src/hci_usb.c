@@ -670,7 +670,16 @@ static int f5_send(usb_ctx *c,unsigned h,const unsigned char *att,int len)
     put16(p,h&0xfff); put16(p+2,len+4); put16(p+4,len); put16(p+6,4);
     memcpy(p+8,att,(size_t)len); log_line("BT10F6: TX ATT"); f52_log(att,len); return op_acl_send(c,p,len+8);
 }
-static unsigned f63_raw_count;
+static unsigned f63_raw_count, f64_target, f64_other, f64_pro, f64_common;
+static void f64_input(const unsigned char *p,int n) {
+    unsigned *count;
+    if(n<3 || p[0]!=0x1b) return;
+    if(le16(p+1)==0x0e) count=&f64_pro;
+    else if(le16(p+1)==0x0a) count=&f64_common;
+    else return;
+    ++*count;
+    if(*count<=10 || *count%250==0) {log_line("BT10F64: input handle=%04x count=%u",le16(p+1),*count);f52_log(p,n);}
+}
 static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
 {
     unsigned char p[HCI_PKT_MAX]; int n, have=0, need=0;
@@ -681,7 +690,9 @@ static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
         }
         while((n=ring_get(&c->acl,p,sizeof p))>0) {
             int pb,chunk;
-            if(n<4 || (le16(p)&0xfff)!=h) continue;
+            if(n<4) continue;
+            if((le16(p)&0xfff)!=h) {f64_other++;continue;}
+            f64_target++;
             if(f6_verbose && (++f63_raw_count<=100 || f63_raw_count%250==0)) {log_line("BT10F6: target ACL");f52_log(p,n);}
             if(le16(p+2)!=(unsigned)(n-4)) {log_line("BT10F6: invalid ACL length");have=need=0;continue;}
             pb=(le16(p)>>12)&3;
@@ -696,7 +707,7 @@ static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
                 if(need<1 || need>cap || chunk>need) {log_line("BT10F6: invalid L2CAP length=%d",need);need=0;continue;}
                 memcpy(out,p+8,(size_t)chunk);have=chunk;
             }
-            if(need && have==need) return have;
+            if(need && have==need) {f64_input(out,have);return have;}
         }
         keep_reads_pending(c); usleep(1000);
     }
@@ -753,14 +764,14 @@ static int f62_step(usb_ctx *c,unsigned h,const unsigned char *cmd,int len,int b
 {
     int i;
     if (!(f62_steps & bit)) {log_line("BT10F62: skipped command=%02x sub=%02x",cmd[0],cmd[3]);return 1;}
-    for(i=0;i<= (optional ? f62_retries : 0);i++) {
+    for(i=0;i<= ((optional || bit==16 || bit==64) ? f62_retries : 0);i++) {
         if(f62_disconnected || c->dead) return 0;
         if(f52_command(c,h,cmd,len)) {usleep((unsigned int)f62_delay*1000U);return 1;}
         if(f62_disconnected || c->dead) return 0;
         log_line("BT10F62: command=%02x sub=%02x missing attempt=%d",cmd[0],cmd[3],i+1);
         usleep((unsigned int)f62_delay*1000U);
     }
-    if(optional && f62_continue) {log_line("BT10F62: continuing after optional command timeout");return 1;}
+    if(f62_continue) {log_line("BT10F64: experimental continuation after missing command=%02x sub=%02x",cmd[0],cmd[3]);return 1;}
     return 0;
 }
 static int gatt_probe(usb_ctx *c,unsigned handle)
@@ -776,7 +787,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
-    f62_disconnected=0; f63_raw_count=0;
+    f62_disconnected=0; f63_raw_count=0; f64_target=f64_other=f64_pro=f64_common=0;
     put16(mtu+1,f6_mtu);
     log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
@@ -785,6 +796,16 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     log_line("BT10F52: peer MTU=%u",le16(rx+1));
     if((f6_mask&1) && !f52_subscribe(c,handle,0x0b)) return 0;
     if((f6_mask&2) && !f52_subscribe(c,handle,0x1f)) return 0;
+    /* Early Pro subscription uses verified cached handle; require response before further ATT requests. */
+    if((f6_mask&4) && f62_continue) {
+        const unsigned char early[]={0x12,0x0f,0,1,0};
+        if(f5_exchange(c,handle,early,sizeof early,rx,0x13)!=1) {
+            log_line("BT10F64: early subscription unconfirmed; proceeding with write commands only");
+            if(f62_disconnected || c->dead) return 0;
+            /* Do not issue further ATT requests after an unconfirmed write. */
+            pro=-1;
+        }
+    }
     if(f6_mask&8) {
     if(!f62_step(c,handle,cmd1,sizeof cmd1,1,0)) return 0;
     if(!f62_step(c,handle,flash,sizeof flash,2,1)) return 0;
@@ -794,7 +815,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     if(!f62_step(c,handle,ready,sizeof ready,32,0)) return 0;
     if(!f62_step(c,handle,features,sizeof features,64,0)) return 0;
     }
-    if(f6_mask&4) {
+    if((f6_mask&4) && pro>=0) {
         if(f5_exchange(c,handle,rate,sizeof rate,rx,0x13)!=1) return 0;
         log_line("BT10F61: Pro report descriptor configured");
         {
@@ -827,10 +848,11 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
                 } else {other++; if(other<=20) f52_log(rx,n);}
             }
             log_line("BT10F63: subscription ACK=%d; notifications pro=%d common=%d other=%d",ack,pro,common,other);
-            return pro+common>0;
+            return f64_pro+f64_common>0;
         }
     }
-    log_line("BT10F52: Pro input enabled; capturing selected inputs");
+    log_line("BT10F64: capturing selected inputs");
+    pro=0;
     end=now_ms()+1000L*f6_capture;
     while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
         if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0e) {pro++; if(pro<=20 || pro%250==0) f52_log(rx,n);}
@@ -838,7 +860,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
         else {other++; if(other<=20) f52_log(rx,n);}
     }
     log_line("BT10F52: notifications pro=%d common=%d other=%d",pro,common,other);
-    return pro+common>0;
+    return f64_pro+f64_common>0;
 }
 
 static int scan_discover(usb_ctx *c, int connect)
@@ -956,6 +978,7 @@ retry_create:
                         log_line("BT10F43: enabling %d ACL reads for verified target",c->n_acl);
                         keep_reads_pending(c);
                         gatt_ok=gatt_probe(c,handle);
+                        log_line("BT10F64: totals target_ACL=%u other_ACL=%u pro=%u common=%u",f64_target,f64_other,f64_pro,f64_common);
                         if(f62_disconnected) {log_line("BT10F62: target already disconnected; no cleanup command");return 0;}
                     }
                     put16(disc,handle); disc[2]=0x13;
