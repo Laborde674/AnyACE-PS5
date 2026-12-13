@@ -374,7 +374,7 @@ static void handle(web_t *w, int fd, char *req)
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/bt") == 0) {
-        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10B - Bluetooth probe</h2><p>May briefly interfere with native Bluetooth. Test with Nintendo unplugged.</p><button onclick=\"probe()\">Probe function 1</button><pre id=\"out\"></pre><script>async function probe(){let b=document.querySelector(\"button\");b.disabled=true;try{let r=await fetch(\"/api/bt_probe\",{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.disabled=false}}</script>";
+        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10B.1 - Bluetooth probe</h2><p>May briefly interfere with native Bluetooth. Test with Nintendo unplugged.</p><button onclick=\"probe(0)\">Probe function 0</button><button onclick=\"probe(1)\">Probe function 1</button><pre id=\"out\"></pre><script>async function probe(n){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
         respond(fd, 200, "text/html; charset=utf-8", page, sizeof page - 1);
         return;
     }
@@ -424,8 +424,8 @@ static void handle(web_t *w, int fd, char *req)
         respond_text(fd, 403, "{\"error\":\"forbidden\"}");
         return;
     }
-    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/bt_probe") == 0) {
-        int ok = hci_usb_probe_second();
+    if (strcmp(method, "POST") == 0 && (strcmp(path, "/api/bt_probe?function=0") == 0 || strcmp(path, "/api/bt_probe?function=1") == 0)) {
+        int ok = hci_usb_probe(path[strlen(path)-1] - '0');
         respond_text(fd, 200, ok ? "{\"response\":true}" : "{\"response\":false}");
         return;
     }
