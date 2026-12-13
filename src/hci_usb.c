@@ -641,12 +641,13 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
     return 0;
 }
 
-static int scan_discover(usb_ctx *c)
+static int scan_discover(usb_ctx *c, int connect)
 {
     const unsigned char params[] = {0, 0x60, 0, 0x30, 0, 0, 0};
     const unsigned char enable[] = {1, 1}, disable[] = {0, 0};
     unsigned char ev[HCI_PKT_MAX];
-    int n, reports = 0, stopped;
+    int n, reports = 0, stopped, found = 0;
+    const unsigned char target[] = {0xfa,0x8e,0x68,0xab,0xa9,0x3c};
     long end;
     if (!scan_cmd(c, 0x200b, params, sizeof params)) return 0;
     if (scan_cmd(c, 0x200c, enable, sizeof enable)) {
@@ -677,16 +678,60 @@ static int scan_discover(usb_ctx *c)
                         k += l+1;
                     }
                     if (reports < 100) log_line("BT10D: ADV %02x:%02x:%02x:%02x:%02x:%02x type=%u RSSI=%d name=%s data=%s", ev[off+7],ev[off+6],ev[off+5],ev[off+4],ev[off+3],ev[off+2],ev[off+1],(int)(int8_t)ev[off+9+dl],name,hex);
+                    if (ev[off] == 0 && ev[off+1] == 0 && !memcmp(ev+off+2,target,6) && dl >= 14 && !memcmp(ev+off+9,"\x02\x01\x06\x1b\xff\x53\x05\x01\x00\x03\x7e\x05\x69\x20",14)) found = 1;
                     reports++; off += 10+dl;
                 }
             }
+            if (connect && found) break;
             keep_reads_pending(c); usleep(1000);
         }
     }
     /* Even if enable completion was lost, attempt to disable scanning. */
     stopped = scan_cmd(c, 0x200c, disable, sizeof disable);
     log_line("BT10D: reports=%d stop_confirmed=%d", reports, stopped);
-    return stopped && reports > 0;
+    if (!connect) return stopped && reports > 0;
+    if (!stopped || !found) { log_line("BT10E: target not verified or scan stop failed"); return 0; }
+    {
+        unsigned char cp[25] = {0x60,0,0x30,0,0,0,0,0,0,0,0,0,0,0x18,0,0x28,0,0,0,0xc8,0,0,0,0,0};
+        int accepted = 0;
+        memcpy(cp+6,target,6);
+        log_line("BT10E: connecting to verified Nintendo target");
+        if (!op_cmd(c,0x200d,cp,sizeof cp)) return 0;
+        end = now_ms()+10000;
+        while (now_ms()<end && !c->dead) {
+            reap(c);
+            while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
+                    log_line("BT10E: create status=%u",ev[2]);
+                    if (ev[2]) return 0;
+                    accepted=1;
+                }
+                if (n>=14 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==0 && ev[6]==0 && ev[7]==0 && !memcmp(ev+8,target,6)) {
+                    unsigned handle=le16(ev+4)&0xfff;
+                    unsigned char disc[3];
+                    log_line("BT10E: connected target handle=%04x",handle);
+                    put16(disc,handle); disc[2]=0x13;
+                    /* Release only the verified target connection. */
+                    if (!op_cmd(c,0x0406,disc,3)) return 0;
+                    end=now_ms()+3000;
+                    while (now_ms()<end && !c->dead) {
+                        reap(c);
+                        while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                            if (n>=6 && ev[0]==5 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
+                                log_line("BT10E: target disconnected cleanly"); return 1;
+                            }
+                        }
+                        keep_reads_pending(c); usleep(1000);
+                    }
+                    log_line("BT10E: target disconnect unconfirmed; restart PS5"); return 0;
+                }
+            }
+            keep_reads_pending(c); usleep(1000);
+        }
+        log_line("BT10E: connection unconfirmed accepted=%d; restart PS5",accepted);
+        /* Do not cancel an unverified shared-controller procedure. */
+        return 0;
+    }
 }
 
 /* 10C: bounded read-only HCI command test; no host stack or ACL writes. */
@@ -699,7 +744,7 @@ int hci_usb_probe(int function, int route)
     hci_function f[HCI_FUNCTIONS_MAX];
     unsigned char cfg[1024], ev[HCI_PKT_MAX];
     int i, n, initialized = 0, result = 0, attempt;
-    if (function != 0 || (route != 1 && route != 2)) return 0;
+    if (function != 0 || (route != 1 && route != 2 && route != 3)) return 0;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
     if (c->fd < 0) return 0;
@@ -739,7 +784,7 @@ int hci_usb_probe(int function, int route)
                 if (n >= 6 && ev[0] == 0x0e && ev[3] == 5 && ev[4] == 0x10) {
                     log_line("BT10C: matching completion status=%u length=%d", (unsigned)ev[5], n);
                     result = ev[5] == 0;
-                    if (result && route == 2) result = scan_discover(c);
+                    if (result && route >= 2) result = scan_discover(c, route == 3);
                     goto finish;
                 }
             }
