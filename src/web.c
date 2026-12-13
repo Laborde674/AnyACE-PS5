@@ -374,7 +374,7 @@ static void handle(web_t *w, int fd, char *req)
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/bt") == 0) {
-        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10B.4 - Bluetooth isolation test</h2><p>260-byte event reads. Test with Nintendo unplugged and two, one, then zero native controllers connected. May interfere with native Bluetooth.</p><button onclick=\"probe(0,0)\">Function 0 - Passive</button> <button onclick=\"probe(0,1)\">Function 0 - Active</button> <button onclick=\"probe(1,0)\">Function 1 - Passive</button> <button onclick=\"probe(1,1)\">Function 1 - Active</button> <button onclick=\"probe(0,2)\">Function 0 - Read diagnostics</button> <button onclick=\"probe(1,2)\">Function 1 - Read diagnostics</button> <pre id=\"out\"></pre><script>async function probe(n,m){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n+\"&route=\"+m,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
+        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10C - HCI response test</h2><p>Connect native controllers first. Do not reconnect during test. Automatically stops after up to three attempts. May disrupt native Bluetooth.</p><button onclick=\"probe(0,1)\">Run HCI test</button> <pre id=\"out\"></pre><script>async function probe(n,m){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n+\"&route=\"+m,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
         respond(fd, 200, "text/html; charset=utf-8", page, sizeof page - 1);
         return;
     }
@@ -427,7 +427,7 @@ static void handle(web_t *w, int fd, char *req)
     if (strcmp(method, "POST") == 0 && strncmp(path, "/api/bt_probe?function=", sizeof "/api/bt_probe?function=" - 1) == 0) {
         int function, route;
         char extra;
-        if (sscanf(path, "/api/bt_probe?function=%d&route=%d%c", &function, &route, &extra) != 2 || function < 0 || function > 1 || route < 0 || route > 2) {
+        if (sscanf(path, "/api/bt_probe?function=%d&route=%d%c", &function, &route, &extra) != 2 || function != 0 || route != 1) {
             respond_text(fd, 400, "{\"error\":\"invalid probe\"}");
             return;
         }
