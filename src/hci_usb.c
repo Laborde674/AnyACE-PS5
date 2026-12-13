@@ -73,6 +73,7 @@ typedef struct {
     int dd_ok;
     unsigned reads_done, reads_empty, status_hist[48];
     unsigned events_seen, acl_seen;
+    unsigned acl_read_ok, acl_read_bad, acl_trace, acl_tail, completion_trace;
     unsigned char sample[12][24];
     int sample_len[12], n_sample;
     unsigned char last_cmd[40];
@@ -174,6 +175,11 @@ static void split_read(usb_ctx *c, int index)
         evstream_feed(&c->es, p, n, now_ms(), event_done, c);
         return;
     }
+    if (c->acl_trace < 40 && n > 0) {
+        c->acl_trace++;
+        if (n >= 4) log_line("BT10F42: raw ACL n=%d flags=%04x declared=%u", n, le16(p), le16(p+2));
+        else log_line("BT10F42: short ACL n=%d", n);
+    }
     while (off + 4 <= n) {              /* ACL: whole packets */
         int total = 4 + (int)le16(p + off + 2);
         if (off + total > n) break;
@@ -181,6 +187,7 @@ static void split_read(usb_ctx *c, int index)
         ring_put(&c->acl, p + off, total);
         off += total;
     }
+    if (off != n) c->acl_tail++;
 }
 
 static int reap(usb_ctx *c)
@@ -210,6 +217,10 @@ static int reap(usb_ctx *c)
             c->first_len = n;
             c->first_frames = c->ep[done.ep_index].aFrames;
             memcpy(c->first_bytes, c->buf[done.ep_index], n < 16 ? (size_t)n : 16);
+        }
+        if (done.ep_index >= N_EVENT_RD) {
+            if (c->ep[done.ep_index].status == 0 && c->ep[done.ep_index].aFrames && c->lenp[done.ep_index][0]) c->acl_read_ok++;
+            else c->acl_read_bad++;
         }
         c->reads_done++;
         {
@@ -666,9 +677,13 @@ static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi
                 while ((en=ring_get(&c->events,ev,sizeof ev))>0) {
                     if (en>=3 && ev[0]==0x13) {
                         int j;
-                        for (j=0;j<ev[2] && 3+4*j+4<=en;j++)
-                            if ((le16(ev+3+4*j)&0xfff)==handle)
-                                log_line("BT10F3: target HCI completed=%u",le16(ev+5+4*j));
+                        for (j=0;j<ev[2] && 3+4*j+4<=en;j++) {
+                            unsigned eh=le16(ev+3+4*j)&0xfff;
+                            if (eh==handle || c->completion_trace<24) {
+                                c->completion_trace++;
+                                log_line("BT10F42: HCI completed handle=%04x count=%u target=%d",eh,le16(ev+5+4*j),eh==handle);
+                            }
+                        }
                     }
                 }
             }
@@ -1049,7 +1064,7 @@ int hci_usb_probe(int function, int route)
         c->n_event++;
     }
     if (route == 6) {
-        for (i=0;i<8;i++) {
+        for (i=0;i<N_ACL_RD;i++) {
             if (!xfer_open(c,N_EVENT_RD+i,c->ep_acl_in,ACL_BUF)) break;
             c->n_acl++;
         }
@@ -1081,6 +1096,7 @@ int hci_usb_probe(int function, int route)
         }
     }
 finish:
+    log_line("BT10F42: ACL summary ok=%u empty_or_failed=%u packets=%u tails=%u",c->acl_read_ok,c->acl_read_bad,c->acl_seen,c->acl_tail);
     log_line("BT10C: result=%d reads=%u events=%u", result, c->reads_done, c->events_seen);
     if (initialized) {
         for (i = 0; i < N_XFER; i++) if (c->busy[i]) {
