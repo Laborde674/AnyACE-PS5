@@ -631,42 +631,55 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
         reap(c);
         while ((n = ring_get(&c->events, ev, sizeof ev)) > 0) {
             if (n >= 6 && ev[0] == 0x0e && ev[3] == (op & 255) && ev[4] == (op >> 8)) {
-                log_line("BT10E3: opcode=%04x status=%u", op, (unsigned)ev[5]);
+                log_line("BT10D: opcode=%04x status=%u", op, (unsigned)ev[5]);
                 return ev[5] == 0;
             }
         }
         keep_reads_pending(c); usleep(1000);
     }
-    log_line("BT10E3: opcode=%04x completion missing", op);
+    log_line("BT10D: opcode=%04x completion missing", op);
     return 0;
 }
 
 static int scan_discover(usb_ctx *c, int connect)
 {
-    const unsigned char params[] = {0, 0, 1, 0, 0x60, 0, 0x30, 0};
-    const unsigned char enable[] = {1, 1, 0, 0, 0, 0}, disable[] = {0, 0, 0, 0, 0, 0};
+    const unsigned char params[] = {0, 0x60, 0, 0x30, 0, 0, 0};
+    const unsigned char enable[] = {1, 1}, disable[] = {0, 0};
     unsigned char ev[HCI_PKT_MAX];
     int n, reports = 0, stopped, found = 0;
     const unsigned char target[] = {0xfa,0x8e,0x68,0xab,0xa9,0x3c};
     long end;
-    if (!scan_cmd(c, 0x2041, params, sizeof params)) return 0;
-    if (scan_cmd(c, 0x2042, enable, sizeof enable)) {
-        log_line("BT10E3: extended passive LE scan started for 15 seconds");
+    if (!scan_cmd(c, 0x200b, params, sizeof params)) return 0;
+    if (scan_cmd(c, 0x200c, enable, sizeof enable)) {
+        log_line("BT10D: passive LE scan started for 15 seconds");
         end = now_ms() + 15000;
         while (now_ms() < end && !c->dead) {
             reap(c);
             while ((n = ring_get(&c->events, ev, sizeof ev)) > 0) {
                 int off = 4, j;
-                if (n < 4 || ev[0] != 0x3e || ev[2] != 0x0d) continue;
-                for (j = 0; j < ev[3] && off + 24 <= n; j++) {
-                    int k, dl = ev[off+23], flags = le16(ev+off);
-                    char hex[511];
-                    if (off + 24 + dl > n) break;
-                    for (k = 0; k < dl; k++) snprintf(hex+2*k, 3, "%02x", ev[off+24+k]);
+                if (n < 4 || ev[0] != 0x3e || ev[2] != 2) continue;
+                for (j = 0; j < ev[3] && off + 10 <= n; j++) {
+                    int k, dl = ev[off+8];
+                    char hex[63], name[32] = {0};
+                    if (dl > 31 || off + 10 + dl > n) break;
+                    for (k = 0; k < dl; k++) snprintf(hex+2*k, 3, "%02x", ev[off+9+k]);
                     hex[2*dl] = 0;
-                    if (reports < 100) log_line("BT10E3: ADV %02x:%02x:%02x:%02x:%02x:%02x type=%u flags=%04x RSSI=%d data=%s", ev[off+8],ev[off+7],ev[off+6],ev[off+5],ev[off+4],ev[off+3],ev[off+2],flags,(int)(int8_t)ev[off+13],hex);
-                    if ((flags & 1) && !(flags & 0x68) && ev[off+2] == 0 && !memcmp(ev+off+3,target,6) && dl >= 14 && !memcmp(ev+off+24,"\x02\x01\x06\x1b\xff\x53\x05\x01\x00\x03\x7e\x05\x69\x20",14)) found = 1;
-                    reports++; off += 24+dl;
+                    for (k = 0; k < dl;) {
+                        int l = ev[off+9+k], t, a;
+                        if (!l || k+l >= dl) break;
+                        t = ev[off+10+k];
+                        if (t == 8 || t == 9) {
+                            for (a = 0; a < l-1 && a < 31; a++) {
+                                unsigned char ch = ev[off+11+k+a];
+                                name[a] = ch >= 32 && ch < 127 ? (char)ch : '.';
+                            }
+                            name[a] = 0;
+                        }
+                        k += l+1;
+                    }
+                    if (reports < 100) log_line("BT10D: ADV %02x:%02x:%02x:%02x:%02x:%02x type=%u RSSI=%d name=%s data=%s", ev[off+7],ev[off+6],ev[off+5],ev[off+4],ev[off+3],ev[off+2],ev[off+1],(int)(int8_t)ev[off+9+dl],name,hex);
+                    if (ev[off] == 0 && ev[off+1] == 0 && !memcmp(ev+off+2,target,6) && dl >= 14 && !memcmp(ev+off+9,"\x02\x01\x06\x1b\xff\x53\x05\x01\x00\x03\x7e\x05\x69\x20",14)) found = 1;
+                    reports++; off += 10+dl;
                 }
             }
             if (connect && found) break;
@@ -674,43 +687,29 @@ static int scan_discover(usb_ctx *c, int connect)
         }
     }
     /* Even if enable completion was lost, attempt to disable scanning. */
-    stopped = scan_cmd(c, 0x2042, disable, sizeof disable);
-    log_line("BT10E3: reports=%d stop_confirmed=%d", reports, stopped);
+    stopped = scan_cmd(c, 0x200c, disable, sizeof disable);
+    log_line("BT10D: reports=%d stop_confirmed=%d", reports, stopped);
     if (!connect) return stopped && reports > 0;
-    if (!stopped || !found) { log_line("BT10E3: target not verified or scan stop failed"); return 0; }
+    if (!stopped || !found) { log_line("BT10E: target not verified or scan stop failed"); return 0; }
     {
-        /* Extended Create Connection: public own/peer address, direct target,
-         * initiating PHY 1M, one 16-byte PHY parameter block. */
-        unsigned char cp[26] = {0,0,0,0,0,0,0,0,0,1,
-                                0x60,0,0x30,0,0x18,0,0x28,0,
-                                0,0,0xc8,0,0,0,0,0};
+        unsigned char cp[25] = {0x60,0,0x30,0,0,0,0,0,0,0,0,0,0,0x18,0,0x28,0,0,0,0xc8,0,0,0,0,0};
         int accepted = 0;
-        memcpy(cp+3,target,6);
-        log_line("BT10E3: connecting to verified Nintendo target via opcode=2043 PHY=1M");
-        if (!op_cmd(c,0x2043,cp,sizeof cp)) return 0;
+        memcpy(cp+6,target,6);
+        log_line("BT10E: connecting to verified Nintendo target");
+        if (!op_cmd(c,0x200d,cp,sizeof cp)) return 0;
         end = now_ms()+10000;
         while (now_ms()<end && !c->dead) {
             reap(c);
             while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
-                if (n>=6 && ev[0]==0x0f && ev[4]==0x43 && ev[5]==0x20) {
-                    log_line("BT10E3: create status=%u raw=%02x %02x %02x %02x %02x %02x",ev[2],ev[0],ev[1],ev[2],ev[3],ev[4],ev[5]);
+                if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
+                    log_line("BT10E: create status=%u",ev[2]);
                     if (ev[2]) return 0;
                     accepted=1;
                 }
-                if (n>=4 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a)) {
-                    int j;
-                    log_line("BT10E3: connection event sub=%02x status=%u length=%d",ev[2],ev[3],n);
-                    for (j=0;j<n;j+=16) {
-                        char hex[49];
-                        int k, count=n-j<16?n-j:16;
-                        for(k=0;k<count;k++) snprintf(hex+3*k,4,"%02x ",ev[j+k]);
-                        log_line("BT10E3: event offset=%d %s",j,hex);
-                    }
-                }
-                if (accepted && n>=14 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==0 && ev[6]==0 && ev[7]==0 && !memcmp(ev+8,target,6)) {
+                if (n>=14 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==0 && ev[6]==0 && ev[7]==0 && !memcmp(ev+8,target,6)) {
                     unsigned handle=le16(ev+4)&0xfff;
                     unsigned char disc[3];
-                    log_line("BT10E3: connected target handle=%04x",handle);
+                    log_line("BT10E: connected target handle=%04x",handle);
                     put16(disc,handle); disc[2]=0x13;
                     /* Release only the verified target connection. */
                     if (!op_cmd(c,0x0406,disc,3)) return 0;
@@ -719,20 +718,65 @@ static int scan_discover(usb_ctx *c, int connect)
                         reap(c);
                         while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                             if (n>=6 && ev[0]==5 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
-                                log_line("BT10E3: target disconnected cleanly"); return 1;
+                                log_line("BT10E: target disconnected cleanly"); return 1;
                             }
                         }
                         keep_reads_pending(c); usleep(1000);
                     }
-                    log_line("BT10E3: target disconnect unconfirmed; restart PS5"); return 0;
+                    log_line("BT10E: target disconnect unconfirmed; restart PS5"); return 0;
                 }
             }
             keep_reads_pending(c); usleep(1000);
         }
-        log_line("BT10E3: connection unconfirmed accepted=%d; restart PS5",accepted);
+        log_line("BT10E: connection unconfirmed accepted=%d; restart PS5",accepted);
         /* Do not cancel an unverified shared-controller procedure. */
         return 0;
     }
+}
+
+/* Save exact Classic scan state; never guess a default. */
+static int read_classic_scan(usb_ctx *c)
+{
+    unsigned char ev[HCI_PKT_MAX];
+    long end;
+    int n;
+    if (!op_cmd(c, 0x0c19, NULL, 0)) return -1;
+    end = now_ms()+1500;
+    while (now_ms()<end && !c->dead) {
+        reap(c);
+        while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+            if (n>=7 && ev[0]==0x0e && le16(ev+3)==0x0c19) {
+                if (ev[5] || ev[6]>3) return -1;
+                return ev[6];
+            }
+        }
+        keep_reads_pending(c); usleep(1000);
+    }
+    return -1;
+}
+
+static int paused_connect(usb_ctx *c)
+{
+    int saved=read_classic_scan(c), result=0, restored, actual;
+    unsigned char off=0, original;
+    log_line("BT10E4: original Classic scan=%d",saved);
+    if (saved<0) return 0;
+    if (!saved) return scan_discover(c,1);
+    original=(unsigned char)saved;
+    if (scan_cmd(c,0x0c1a,&off,1) && read_classic_scan(c)==0) {
+        log_line("BT10E4: Classic scan suspended and verified");
+        result=scan_discover(c,1);
+    } else log_line("BT10E4: pause unconfirmed; skipping connection");
+    /* Restore even when the pause completion was lost. */
+    restored=scan_cmd(c,0x0c1a,&original,1);
+    actual=read_classic_scan(c);
+    if (actual!=saved && !c->dead) {
+        restored=scan_cmd(c,0x0c1a,&original,1);
+        actual=read_classic_scan(c);
+    }
+    log_line("BT10E4: restore completion=%d expected=%d actual=%d",restored,saved,actual);
+    if (actual!=saved) log_line("BT10E4: WARNING restore unverified; restart PS5");
+    return result && actual==saved;
 }
 
 /* Read-only capability diagnostics; bounded waits and opcode matching. */
@@ -827,7 +871,8 @@ int hci_usb_probe(int function, int route)
                     log_line("BT10C: matching completion status=%u length=%d", (unsigned)ev[5], n);
                     result = ev[5] == 0;
                     if (result && route == 4) result = capability_probe(c);
-                    else if (result && route >= 2) result = scan_discover(c, route == 3);
+                    else if (result && route == 3) result = paused_connect(c);
+                    else if (result && route == 2) result = scan_discover(c, 0);
                     goto finish;
                 }
             }
