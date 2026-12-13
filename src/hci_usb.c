@@ -692,10 +692,13 @@ static int scan_discover(usb_ctx *c, int connect)
     if (!connect) return stopped && reports > 0;
     if (!stopped || !found) { log_line("BT10E: target not verified or scan stop failed"); return 0; }
     {
-        unsigned char cp[25] = {0x60,0,0x30,0,0,0,0,0,0,0,0,0,0,0x18,0,0x28,0,0,0,0xc8,0,0,0,0,0};
-        int accepted = 0;
+        unsigned char cp[25] = {0x60,0,0x30,0,0,0,0,0,0,0,0,0,0,0x06,0,0x0c,0,0,0,0xc8,0,0,0,0,0};
+        int accepted = 0, retry = 0;
+        const unsigned delays[] = {300,800,1500};
         memcpy(cp+6,target,6);
         log_line("BT10E: connecting to verified Nintendo target");
+retry_create:
+        log_line("BT10E5: create attempt=%d",retry+1);
         if (!op_cmd(c,0x200d,cp,sizeof cp)) return 0;
         end = now_ms()+10000;
         while (now_ms()<end && !c->dead) {
@@ -703,6 +706,34 @@ static int scan_discover(usb_ctx *c, int connect)
             while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                 if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
                     log_line("BT10E: create status=%u",ev[2]);
+                    if (ev[2] == 0x0c && !accepted && connect == 2 && retry < 3) {
+                        long wait_end;
+                        int cancelled = 0, ended = 0;
+                        log_line("BT10E5: explicitly requested shared LE cancellation");
+                        if (!op_cmd(c,0x200e,NULL,0)) return 0;
+                        wait_end = now_ms()+2000;
+                        while (now_ms()<wait_end && !c->dead) {
+                            reap(c);
+                            while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                                if (n>=6 && ev[0]==0x0e && le16(ev+3)==0x200e) {
+                                    log_line("BT10E5: cancel status=%u",ev[5]);
+                                    if (ev[5]) return 0;
+                                    cancelled=1;
+                                }
+                                if (n>=4 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==2) ended=1;
+                            }
+                            if (cancelled && ended) break;
+                            keep_reads_pending(c); usleep(1000);
+                        }
+                        log_line("BT10E5: cancel confirmed=%d terminal event=%d",cancelled,ended);
+                        if (!cancelled || !ended) return 0;
+                        wait_end=now_ms()+delays[retry++];
+                        while (now_ms()<wait_end && !c->dead) {
+                            reap(c); keep_reads_pending(c); usleep(1000);
+                        }
+                        if (c->dead) return 0;
+                        goto retry_create;
+                    }
                     if (ev[2]) return 0;
                     accepted=1;
                 }
@@ -830,7 +861,7 @@ int hci_usb_probe(int function, int route)
     hci_function f[HCI_FUNCTIONS_MAX];
     unsigned char cfg[1024], ev[HCI_PKT_MAX];
     int i, n, initialized = 0, result = 0, attempt;
-    if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4)) return 0;
+    if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5)) return 0;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
     if (c->fd < 0) return 0;
@@ -870,7 +901,8 @@ int hci_usb_probe(int function, int route)
                 if (n >= 6 && ev[0] == 0x0e && ev[3] == 5 && ev[4] == 0x10) {
                     log_line("BT10C: matching completion status=%u length=%d", (unsigned)ev[5], n);
                     result = ev[5] == 0;
-                    if (result && route == 4) result = capability_probe(c);
+                    if (result && route == 5) result = scan_discover(c, 2);
+                    else if (result && route == 4) result = capability_probe(c);
                     else if (result && route == 3) result = paused_connect(c);
                     else if (result && route == 2) result = scan_discover(c, 0);
                     goto finish;
