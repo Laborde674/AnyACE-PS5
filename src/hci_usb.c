@@ -664,7 +664,7 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
                 unsigned last=0;
                 if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
                 len=le16(pkt+4);
-                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=len+4) continue;
+                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=(unsigned int)(len+4)) continue;
                 log_line("BT10F1: ATT RX opcode=%02x length=%d",pkt[8],len);
                 if (pkt[8]==1 && len==5 && pkt[9]==0x10) {
                     log_line("BT10F1: ATT error=%02x services=%d Nintendo=%d",pkt[12],count,found);
