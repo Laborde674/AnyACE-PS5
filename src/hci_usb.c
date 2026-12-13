@@ -774,6 +774,78 @@ static int f62_step(usb_ctx *c,unsigned h,const unsigned char *cmd,int len,int b
     if(f62_continue) {log_line("BT10F65: experimental continuation after missing command=%02x sub=%02x",cmd[0],cmd[3]);return 1;}
     return 0;
 }
+/* Protocol sequence reference: Martin BTS, BlueZ switch2 v2 patch,
+ * 2026-03-08, GPL-2.0-or-later. Independently adapted to existing ATT transport.
+ * https://www.spinics.net/lists/linux-bluetooth/msg127380.html */
+static int f66_bluez(usb_ctx *c,unsigned h)
+{
+    static const struct {int len; unsigned char data[28];} steps[]={
+        {16,{0x03,0x91,0x01,0x0d,0x00,0x08,0x00,0x00,0x01,0x00,0xff,0xff,0xff,0xff,0xff,0xff}},
+        {8,{0x07,0x91,0x01,0x01,0x00,0x00,0x00,0x00}},
+        {8,{0x16,0x91,0x01,0x01,0x00,0x00,0x00,0x00}},
+        {9,{0x15,0x91,0x01,0x03,0x00,0x01,0x00,0x00,0x00}},
+        {12,{0x0c,0x91,0x01,0x02,0x00,0x04,0x00,0x00,0x2f,0x00,0x00,0x00}},
+        {8,{0x11,0x91,0x01,0x03,0x00,0x00,0x00,0x00}},
+        {28,{0x0a,0x91,0x01,0x08,0x00,0x14,0x00,0x00,0x01,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x35,0x00,0x46,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+        {12,{0x0c,0x91,0x01,0x04,0x00,0x04,0x00,0x00,0x2f,0x00,0x00,0x00}},
+        {12,{0x03,0x91,0x01,0x0a,0x00,0x04,0x00,0x00,0x09,0x00,0x00,0x00}},
+        {8,{0x10,0x91,0x01,0x01,0x00,0x00,0x00,0x00}},
+        {8,{0x01,0x91,0x01,0x0c,0x00,0x00,0x00,0x00}},
+        {16,{0x09,0x91,0x01,0x07,0x00,0x08,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+        {16,{0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x09,0x7e,0x00,0x00,0xa8,0x30,0x01,0x00}},
+        {16,{0x02,0x91,0x01,0x04,0x00,0x08,0x00,0x00,0x09,0x7e,0x00,0x00,0xe8,0x30,0x01,0x00}}
+    };
+    const unsigned char descriptors[]={0x0f,0x0b,0x1f,0x23,0x27};
+    unsigned char rx[HCI_PKT_MAX], tx[31], mtu[]={2,0,0}, wr[]={0x12,0x1b,0,1,0};
+    int n; long end;
+    put16(mtu+1,f6_mtu);
+    log_line("BT10F66: BlueZ mode; no early input subscriptions");
+    n=f5_exchange(c,h,mtu,sizeof mtu,rx,3);
+    if(n!=3 || le16(rx+1)<66 || f6_mtu<66) return 0;
+    if(f5_exchange(c,h,wr,sizeof wr,rx,0x13)!=1) return 0;
+    for(unsigned i=0;i<sizeof steps/sizeof steps[0];i++) {
+        int ack=0;
+        tx[0]=0x52;tx[1]=0x14;tx[2]=0;
+        memcpy(tx+3,steps[i].data,(size_t)steps[i].len);
+        for(int attempt=0;attempt<=f62_retries && !ack;attempt++) {
+            log_line("BT10F66: step=%u/14 command=%02x sub=%02x attempt=%d",i+1,tx[3],tx[6],attempt+1);
+            if(!f5_send(c,h,tx,3+steps[i].len)) return 0;
+            end=now_ms()+1000L*f6_timeout;
+            while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
+                f52_log(rx,n);
+                if(n>=5 && rx[0]==0x1b && le16(rx+1)==0x1a && rx[3]==tx[3]) {
+                    log_line("BT10F66: matching ACK status=%02x",rx[4]);
+                    if(rx[4]!=1) return 0;
+                    ack=1;break;
+                }
+            }
+            if(f62_disconnected || c->dead) return 0;
+        }
+        if(!ack) {log_line("BT10F66: missing ACK; stopping strict initialization");return 0;}
+        usleep((unsigned int)f62_delay*1000U);
+    }
+    log_line("BT10F66: all 14 steps acknowledged; enabling inputs");
+    for(unsigned i=0;i<sizeof descriptors;i++) {
+        wr[1]=descriptors[i];
+        if(!f5_send(c,h,wr,sizeof wr)) return 0;
+        end=now_ms()+1000L*f6_timeout;
+        int ack=0;
+        while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
+            if(n==1 && rx[0]==0x13) {ack=1;break;}
+            if(n==5 && rx[0]==1 && rx[1]==0x12) {ack=-1;f52_log(rx,n);break;}
+        }
+        log_line("BT10F66: CCCD=%04x ACK=%d",wr[1],ack);
+        if(f62_disconnected || c->dead) return 0;
+        if(!ack) break; /* outstanding request: do not send another */
+    }
+    log_line("BT10F66: capture start; move sticks and press buttons");
+    end=now_ms()+1000L*f6_capture;
+    while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
+        if(rx[0]!=0x1b) f52_log(rx,n);
+    }
+    log_line("BT10F66: capture pro=%u common=%u",f64_pro,f64_common);
+    return f64_pro+f64_common>0;
+}
 static int gatt_probe(usb_ctx *c,unsigned handle)
 {
     unsigned char rx[HCI_PKT_MAX];
@@ -799,6 +871,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
     f62_disconnected=0; f63_raw_count=0; f64_target=f64_other=f64_pro=f64_common=0;
+    if(f62_steps&8192) return f66_bluez(c,handle);
     put16(mtu+1,f6_mtu);
     log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
