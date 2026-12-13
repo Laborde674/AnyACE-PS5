@@ -302,6 +302,22 @@ static int fs_poll(wired_pad *p)
                  index == EP_SW2_OUT ? "OUT" : "IN",
                  p->sw2_step + 1, st, len);
 
+        if (index == EP_SW2_IN && st == 0 &&
+            p->eps[index].aFrames > 0 && len > 0) {
+            char hex[193];
+            int j, count = len < 64 ? len : 64;
+
+            hex[0] = 0;
+
+            for (j = 0; j < count; j++)
+                snprintf(hex + j * 3,
+                         sizeof hex - (size_t)j * 3,
+                         "%02x ", p->data[index][j]);
+
+            log_line("SWITCH2: RESPONSE step=%d %s",
+                     p->sw2_step + 1, hex);
+        }
+
         if (index == EP_SW2_OUT) {
             if (st == 0) {
                 p->sw2_phase = 2;
@@ -366,9 +382,14 @@ static void switch2_tick(wired_pad *p, long now)
     if (now < p->sw2_next)
         return;
 
+    if (p->sw2_step == 14 && p->sw2_phase == 0) {
+        log_line("SWITCH2: skipping command 15 (disconnect test)");
+        p->sw2_step++;
+    }
+
     if (p->sw2_step >= count) {
         p->sw2_ready = 1;
-        log_line("SWITCH2: all 17 initialization commands completed");
+        log_line("SWITCH2: initialization completed (command 15 skipped)");
         return;
     }
 
