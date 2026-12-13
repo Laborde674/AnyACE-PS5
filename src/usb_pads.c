@@ -552,6 +552,43 @@ static void try_node(const char *node, long now)
         pid = UGETW(dd.idProduct);
     }
 
+
+    if (vid == 0x057E && pid == 0x2069) {
+        int pos = 0;
+        int iface = -1;
+
+        log_line("SWITCH2: diagnostic build detected");
+
+        while (pos + 2 <= cfglen) {
+            int len = cfg[pos];
+            int type = cfg[pos + 1];
+
+            if (len < 2 || pos + len > cfglen)
+                break;
+
+            if (type == 0x04 && len >= 9) {
+                iface = cfg[pos + 2];
+
+                log_line(
+                    "SWITCH2: interface=%d alt=%d class=%02x subclass=%02x protocol=%02x",
+                    iface, cfg[pos + 3],
+                    cfg[pos + 5], cfg[pos + 6],
+                    cfg[pos + 7]);
+            }
+
+            if (type == 0x05 && len >= 7) {
+                log_line(
+                    "SWITCH2: interface=%d endpoint=%02x type=%d maxpacket=%d",
+                    iface, cfg[pos + 2],
+                    cfg[pos + 3] & 3,
+                    cfg[pos + 4] |
+                    (cfg[pos + 5] << 8));
+            }
+
+            pos += len;
+        }
+    }
+
     /* Which kind: by the interface the device presents. */
     if (find_iface(cfg, cfglen, 0xFF, 0x47, 0xD0, &lay)) {
         kind = WIRED_GIP;
