@@ -68,6 +68,9 @@ typedef struct {
     int pending[EP_MAX];
     int sw2_step, sw2_phase, sw2_ready;
     int sw2_raw_logged;
+    int rumble_mode, rumble_stops, rumble_pending;
+    unsigned rumble_seq, rumble_ok, rumble_err;
+    long rumble_until, rumble_next;
     long sw2_next;
     long t_out;                 /* when the OUT transfer was queued */
 
@@ -333,6 +336,12 @@ static int fs_poll(wired_pad *p)
         }
         return 0;
     }
+    if (index == EP_OUT && p->rumble_pending) {
+        p->rumble_pending = 0;
+        if (p->eps[index].status == 0 && p->eps[index].aFrames > 0)
+            p->rumble_ok++;
+        else p->rumble_err++;
+    }
     if (index != EP_IN) return 0;
     status = (int)p->eps[EP_IN].status;
     if (status == USB_ERR_TIMEOUT || status == USB_ERR_CANCELLED) return 0;
@@ -369,6 +378,7 @@ static const struct {
     {8, {0x03, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
     {11, {0x0a, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x00}},
     {16, {0x09, 0x91, 0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {8, {0x01, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
 };
 
 static void switch2_tick(wired_pad *p, long now)
@@ -573,6 +583,7 @@ static int bring_up(wired_pad *p, long now)
         p->sw2_phase = 0;
         p->sw2_ready = 0;
         p->sw2_raw_logged = 0;
+        p->rumble_mode = p->rumble_stops = p->rumble_pending = 0;
         p->sw2_next = now + 100;
     }
 
@@ -920,6 +931,67 @@ static void on_message(wired_pad *p, const unsigned char *msg, int n, long now)
     }
 }
 
+/* HD rumble encoding adapted from TomGGB/Switch2Pad (MIT), protocol.py. */
+static void rumble_encode(unsigned char *b, unsigned seq, unsigned amp)
+{
+    unsigned hi = 0x187, lo = 0x112;
+    b[0] = 0x50 | (seq & 15);
+    b[1] = hi & 255;
+    b[2] = ((amp >> 4) & 0xfc) | ((hi >> 8) & 3);
+    b[3] = ((amp >> 12) | (lo << 4)) & 255;
+    b[4] = (amp & 0xc0) | ((lo >> 4) & 0x3f);
+    b[5] = (amp >> 8) & 255;
+}
+
+static void switch2_rumble_tick(wired_pad *p, long now)
+{
+    unsigned char pkt[64] = {0};
+    if (p->rumble_mode && now >= p->rumble_until) {
+        p->rumble_mode = 0;
+        p->rumble_stops = 5;
+    }
+    if ((!p->rumble_mode && !p->rumble_stops) ||
+        p->pending[EP_OUT] || now < p->rumble_next) return;
+    pkt[0] = 2;
+    rumble_encode(pkt + 1, p->rumble_seq, (p->rumble_mode & 1) ? 8700 : 0);
+    rumble_encode(pkt + 17, p->rumble_seq, (p->rumble_mode & 2) ? 8700 : 0);
+    p->rumble_next = now + 12;
+    if (pad_send(p, pkt, sizeof pkt)) {
+        p->rumble_pending = 1;
+        p->rumble_seq++;
+        if (!p->rumble_mode) p->rumble_stops--;
+    } else p->rumble_err++;
+}
+
+int usb_rumble_test(int mode)
+{
+    int i;
+    for (i = 0; i < WIRED_MAX_PADS; i++) {
+        wired_pad *p = &g_pad[i];
+        if (!p->used || !is_switch2(p) || !p->sw2_ready ||
+            p->state != WIRED_ST_LIVE || p->lay.ep_out != 1) continue;
+        p->rumble_mode = mode;
+        p->rumble_until = now_ms() + 1000;
+        p->rumble_stops = mode ? 0 : 5;
+        p->rumble_next = 0;
+        log_line("SWITCH2: rumble test mode=%d", mode);
+        return 1;
+    }
+    return 0;
+}
+
+int usb_rumble_status(char *out, size_t cap)
+{
+    int i;
+    for (i = 0; i < WIRED_MAX_PADS; i++) {
+        wired_pad *p = &g_pad[i];
+        if (p->used && is_switch2(p) && p->sw2_ready && p->state == WIRED_ST_LIVE)
+            return snprintf(out, cap, "{\"ready\":1,\"mode\":%d,\"completed\":%u,\"errors\":%u}",
+                            p->rumble_mode, p->rumble_ok, p->rumble_err);
+    }
+    return snprintf(out, cap, "{\"ready\":0}");
+}
+
 static void pad_poll(wired_pad *p, long now)
 {
     const unsigned char *msg;
@@ -968,7 +1040,8 @@ static void pad_poll(wired_pad *p, long now)
     } else {
         p->t_err_first = 0;             /* a quiet endpoint is a healthy one */
     }
-    if (p->pending[EP_OUT] && now - p->t_out > 1000) p->pending[EP_OUT] = 0;
+    if (p->pending[EP_OUT] && now - p->t_out > 1000 && !p->rumble_pending) p->pending[EP_OUT] = 0;
+    if (is_switch2(p)) switch2_rumble_tick(p, now);
 
     /* Gone: detached, its node vanished, or real transfer errors go on. */
     if (p->gone || access(p->node, F_OK) != 0) {

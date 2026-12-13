@@ -1,4 +1,5 @@
 #include "web.h"
+#include "usb_pads.h"
 #include "ps5_vpad.h"
 #include "log.h"
 #include "util.h"
@@ -393,6 +394,17 @@ static void handle(web_t *w, int fd, char *req)
         return;
     }
 
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/rumble") == 0) {
+        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>AnyACE Rumble</title><style>body{font:18px system-ui;background:#15171b;color:white;padding:16px}button{padding:16px;margin:5px}pre{white-space:pre-wrap}</style><h2>Build 9A - USB rumble</h2><p>30% amplitude, one second. First connected Switch 2 Pro only.</p><button onclick=\"test(1)\">Left</button><button onclick=\"test(2)\">Right</button><button onclick=\"test(3)\">Both</button><button onclick=\"test(0)\">Stop</button><pre id=\"msg\"></pre><pre id=\"status\"></pre><script>async function test(m){try{let r=await fetch('/api/rumble?mode='+m,{method:'POST',headers:{'X-AnyPad':'1'}});document.getElementById('msg').textContent=await r.text()}catch(e){document.getElementById('msg').textContent=String(e)}}async function tick(){try{let r=await fetch('/api/rumble',{cache:'no-store'});document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2)}catch(e){document.getElementById('status').textContent=String(e)}}setInterval(tick,500);tick()</script>";
+        respond(fd, 200, "text/html; charset=utf-8", page, sizeof page - 1);
+        return;
+    }
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/rumble") == 0) {
+        char body[256];
+        usb_rumble_status(body, sizeof body);
+        respond_text(fd, 200, body);
+        return;
+    }
     if (strncmp(path, "/api/", 5) != 0) {
         respond_text(fd, 404, "{\"error\":\"not found\"}");
         return;
@@ -404,6 +416,12 @@ static void handle(web_t *w, int fd, char *req)
     if (strcmp(method, "POST") == 0 &&
         (!header(req, "X-AnyPad", custom, sizeof custom) || strcmp(custom, "1") != 0)) {
         respond_text(fd, 403, "{\"error\":\"forbidden\"}");
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strncmp(path, "/api/rumble?mode=", 17) == 0 &&
+        strlen(path) == 18 && path[17] >= '0' && path[17] <= '3') {
+        int ok = usb_rumble_test(path[17] - '0');
+        respond_text(fd, ok ? 200 : 400, ok ? "{\"queued\":true}" : "{\"error\":\"no ready controller\"}");
         return;
     }
     if (strcmp(method, "POST") == 0 &&

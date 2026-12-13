@@ -21,6 +21,7 @@
 #ifndef ANYPAD_USB_PADS_H
 #define ANYPAD_USB_PADS_H
 
+#include <stddef.h>
 #include "host.h"
 #include "pad.h"
 
@@ -54,5 +55,8 @@ int  usb_pads_set_output(int slot, const pad_output *out);
 
 /* The i-th attached wired pad, for the page. Returns 0 past the end. */
 int  usb_pads_get(int i, wired_pad_info *info, pad_state *st);
+
+int usb_rumble_test(int mode);
+int usb_rumble_status(char *out, size_t cap);
 
 #endif
