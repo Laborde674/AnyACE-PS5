@@ -32,7 +32,7 @@ static char g_node[32];
  * caps the transfers one process may have open (around 65), so events get
  * buffers sized for the largest event and ACL reads take the rest. */
 #define N_EVENT_RD  48
-#define N_ACL_RD    16
+#define N_ACL_RD    8
 #define ACL_BUF     HCI_PKT_MAX
 
 #define X_ACL_OUT   (N_EVENT_RD + N_ACL_RD)
@@ -54,6 +54,7 @@ typedef struct {
     uint32_t lenp[N_XFER][1];
     unsigned char buf[N_XFER][ACL_BUF];
     unsigned char busy[N_XFER];
+    int defer_acl;
     int n_event, n_acl;             /* reads actually opened */
     int dead;                       /* the device went away */
     ring events, acl;
@@ -239,7 +240,7 @@ static void keep_reads_pending(usb_ctx *c)
 
     for (i = 0; i < c->n_event; i++)
         if (!c->busy[i]) xfer_start(c, i, c->ev_read_len);
-    for (i = 0; i < c->n_acl; i++)
+    for (i = 0; !c->defer_acl && i < c->n_acl; i++)
         if (!c->busy[N_EVENT_RD + i]) xfer_start(c, N_EVENT_RD + i, ACL_BUF);
 }
 
@@ -797,13 +798,16 @@ static int scan_discover(usb_ctx *c, int connect)
     long end;
     if (!scan_cmd(c, 0x200b, params, sizeof params)) return 0;
     if (scan_cmd(c, 0x200c, enable, sizeof enable)) {
-        log_line("BT10D: passive LE scan started for 15 seconds");
-        end = now_ms() + 15000;
+        log_line("BT10D: passive LE scan started for 30 seconds");
+        end = now_ms() + 30000;
         while (now_ms() < end && !c->dead) {
             reap(c);
             while ((n = ring_get(&c->events, ev, sizeof ev)) > 0) {
                 int off = 4, j;
-                if (n < 4 || ev[0] != 0x3e || ev[2] != 2) continue;
+                if (n < 4 || ev[0] != 0x3e || ev[2] != 2) {
+                    if (n>=3) log_line("BT10F43: scan other event=%02x byte2=%02x len=%d",(unsigned)ev[0],(unsigned)ev[2],n);
+                    continue;
+                }
                 for (j = 0; j < ev[3] && off + 10 <= n; j++) {
                     int k, dl = ev[off+8];
                     char hex[63], name[32] = {0};
@@ -894,7 +898,12 @@ retry_create:
                     unsigned char disc[3];
                     int gatt_ok=1;
                     log_line("BT10E: connected target handle=%04x",handle);
-                    if (connect == 3) gatt_ok=gatt_probe(c,handle);
+                    if (connect == 3) {
+                        c->defer_acl=0;
+                        log_line("BT10F43: enabling %d ACL reads for verified target",c->n_acl);
+                        keep_reads_pending(c);
+                        gatt_ok=gatt_probe(c,handle);
+                    }
                     put16(disc,handle); disc[2]=0x13;
                     /* Release only the verified target connection. */
                     if (!op_cmd(c,0x0406,disc,3)) return 0;
@@ -1064,12 +1073,13 @@ int hci_usb_probe(int function, int route)
         c->n_event++;
     }
     if (route == 6) {
+        c->defer_acl=1;
         for (i=0;i<N_ACL_RD;i++) {
             if (!xfer_open(c,N_EVENT_RD+i,c->ep_acl_in,ACL_BUF)) break;
             c->n_acl++;
         }
         if (!c->n_acl) goto finish;
-        log_line("BT10F3: event reads=%d ACL reads=%d OUT=%02x",c->n_event,c->n_acl,c->ep_acl_out);
+        log_line("BT10F43: event reads=%d ACL reads deferred=%d OUT=%02x",c->n_event,c->n_acl,c->ep_acl_out);
     } else log_line("BT10C: opened %d event reads; no ACL reads or writes", c->n_event);
     if (!c->n_event) goto finish;
     keep_reads_pending(c);
