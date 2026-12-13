@@ -20,6 +20,7 @@
 #ifndef PH_PS5_VPAD_H
 #define PH_PS5_VPAD_H
 
+#include <stddef.h>
 #include "pad.h"
 
 /* Pad slots: HOST_MAX_PADS Bluetooth ones, then GIP_MAX_PADS wired ones. */
