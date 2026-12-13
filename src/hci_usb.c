@@ -641,6 +641,57 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
     return 0;
 }
 
+/* Bounded read-only ATT discovery, default MTU 23. */
+static int gatt_probe(usb_ctx *c, unsigned handle)
+{
+    unsigned start=1;
+    int count=0, found=0, round;
+    const unsigned char uuid[16]={0xd0,0x7f,0xdf,0x09,0x8f,0x11,0x8f,0x82,0xad,0x49,0xfe,0x89,0xbe,0xe9,0x7d,0xab};
+    for (round=0; round<16 && start<=0xffff && !c->dead; round++) {
+        unsigned char req[15], pkt[HCI_PKT_MAX];
+        long end;
+        int got=0, n;
+        put16(req,handle|0x2000); put16(req+2,11);
+        put16(req+4,7); put16(req+6,4);
+        req[8]=0x10; put16(req+9,start); put16(req+11,0xffff); put16(req+13,0x2800);
+        log_line("BT10F1: ATT service request start=%04x",start);
+        if (!op_acl_send(c,req,sizeof req)) break;
+        end=now_ms()+1800;
+        while (now_ms()<end && !c->dead && !got) {
+            reap(c);
+            while ((n=ring_get(&c->acl,pkt,sizeof pkt))>0) {
+                int len, size, off;
+                unsigned last=0;
+                if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
+                len=le16(pkt+4);
+                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=len+4) continue;
+                log_line("BT10F1: ATT RX opcode=%02x length=%d",pkt[8],len);
+                if (pkt[8]==1 && len==5 && pkt[9]==0x10) {
+                    log_line("BT10F1: ATT error=%02x services=%d Nintendo=%d",pkt[12],count,found);
+                    return pkt[12]==0x0a && found;
+                }
+                if (pkt[8]!=0x11 || len<2) continue;
+                size=pkt[9];
+                if ((size!=6 && size!=20) || len<=2 || (len-2)%size) return 0;
+                for (off=10; off+size<=n; off+=size) {
+                    unsigned first=le16(pkt+off), finish=le16(pkt+off+2);
+                    if (first<start || finish<first || (last && first<=last)) return 0;
+                    last=finish; count++;
+                    log_line("BT10F1: service %04x-%04x UUID bytes=%d",first,finish,size-4);
+                    if (size==20 && !memcmp(pkt+off+4,uuid,16)) {
+                        found=1; log_line("BT10F1: Nintendo proprietary service verified");
+                    }
+                }
+                start=last+1; got=1; break;
+            }
+            keep_reads_pending(c); usleep(1000);
+        }
+        if (!got) { log_line("BT10F1: ATT response timeout"); return 0; }
+    }
+    log_line("BT10F1: services=%d Nintendo=%d",count,found);
+    return found && start>0xffff;
+}
+
 static int scan_discover(usb_ctx *c, int connect)
 {
     const unsigned char params[] = {0, 0x60, 0, 0x30, 0, 0, 0};
@@ -706,7 +757,7 @@ retry_create:
             while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                 if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
                     log_line("BT10E: create status=%u",ev[2]);
-                    if (ev[2] == 0x0c && !accepted && connect == 2 && retry < 3) {
+                    if (ev[2] == 0x0c && !accepted && connect >= 2 && retry < 3) {
                         long wait_end;
                         int cancelled = 0, ended = 0;
                         log_line("BT10E5: explicitly requested shared LE cancellation");
@@ -740,7 +791,9 @@ retry_create:
                 if (n>=14 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==0 && ev[6]==0 && ev[7]==0 && !memcmp(ev+8,target,6)) {
                     unsigned handle=le16(ev+4)&0xfff;
                     unsigned char disc[3];
+                    int gatt_ok=1;
                     log_line("BT10E: connected target handle=%04x",handle);
+                    if (connect == 3) gatt_ok=gatt_probe(c,handle);
                     put16(disc,handle); disc[2]=0x13;
                     /* Release only the verified target connection. */
                     if (!op_cmd(c,0x0406,disc,3)) return 0;
@@ -749,7 +802,7 @@ retry_create:
                         reap(c);
                         while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                             if (n>=6 && ev[0]==5 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
-                                log_line("BT10E: target disconnected cleanly"); return 1;
+                                log_line("BT10E: target disconnected cleanly"); return gatt_ok;
                             }
                         }
                         keep_reads_pending(c); usleep(1000);
@@ -861,7 +914,7 @@ int hci_usb_probe(int function, int route)
     hci_function f[HCI_FUNCTIONS_MAX];
     unsigned char cfg[1024], ev[HCI_PKT_MAX];
     int i, n, initialized = 0, result = 0, attempt;
-    if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5)) return 0;
+    if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5 && route != 6)) return 0;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
     if (c->fd < 0) return 0;
@@ -880,14 +933,27 @@ int hci_usb_probe(int function, int route)
         c->ep[i].ppBuffer = c->bufp[i]; c->ep[i].pLength = c->lenp[i];
         c->ep[i].nFrames = 1; c->ep[i].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
     }
-    memset(&init, 0, sizeof init); init.pEndpoints = c->ep; init.ep_index_max = N_EVENT_RD;
+    memset(&init, 0, sizeof init); init.pEndpoints = c->ep; init.ep_index_max = route == 6 ? N_XFER : N_EVENT_RD;
     if (ioctl(c->fd, USB_FS_INIT, &init) != 0) goto finish;
     initialized = 1;
+    if (route == 6) {
+        c->ep_acl_in=f[0].ep_acl_in; c->ep_acl_out=f[0].ep_acl_out;
+        c->out_idx=X_ACL_OUT;
+        c->ep[X_ACL_OUT].flags=USB_FS_FLAG_FORCE_SHORT;
+        if (!xfer_open(c,X_ACL_OUT,c->ep_acl_out,ACL_BUF)) goto finish;
+    }
     for (i = 0; i < N_EVENT_RD; i++) {
         if (!xfer_open(c, i, 0x81, 260)) break;
         c->n_event++;
     }
-    log_line("BT10C: opened %d event reads; no ACL reads or writes", c->n_event);
+    if (route == 6) {
+        for (i=0;i<8;i++) {
+            if (!xfer_open(c,N_EVENT_RD+i,c->ep_acl_in,ACL_BUF)) break;
+            c->n_acl++;
+        }
+        if (!c->n_acl) goto finish;
+        log_line("BT10F1: event reads=%d ACL reads=%d OUT=%02x",c->n_event,c->n_acl,c->ep_acl_out);
+    } else log_line("BT10C: opened %d event reads; no ACL reads or writes", c->n_event);
     if (!c->n_event) goto finish;
     keep_reads_pending(c);
     for (attempt = 0; attempt < 3 && !c->dead; attempt++) {
@@ -901,7 +967,8 @@ int hci_usb_probe(int function, int route)
                 if (n >= 6 && ev[0] == 0x0e && ev[3] == 5 && ev[4] == 0x10) {
                     log_line("BT10C: matching completion status=%u length=%d", (unsigned)ev[5], n);
                     result = ev[5] == 0;
-                    if (result && route == 5) result = scan_discover(c, 2);
+                    if (result && route == 6) result = scan_discover(c, 3);
+                    else if (result && route == 5) result = scan_discover(c, 2);
                     else if (result && route == 4) result = capability_probe(c);
                     else if (result && route == 3) result = paused_connect(c);
                     else if (result && route == 2) result = scan_discover(c, 0);
@@ -914,7 +981,7 @@ int hci_usb_probe(int function, int route)
 finish:
     log_line("BT10C: result=%d reads=%u events=%u", result, c->reads_done, c->events_seen);
     if (initialized) {
-        for (i = 0; i < c->n_event; i++) if (c->busy[i]) {
+        for (i = 0; i < N_XFER; i++) if (c->busy[i]) {
             struct usb_fs_stop st;
             memset(&st, 0, sizeof st); st.ep_index = (uint8_t)i;
             ioctl(c->fd, USB_FS_STOP, &st);

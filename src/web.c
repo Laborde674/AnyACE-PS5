@@ -374,7 +374,7 @@ static void handle(web_t *w, int fd, char *req)
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/bt") == 0) {
-        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10E.5 - BLE recovery test</h2><p>Connect native controllers first. Do not reconnect during test. Temporarily disables Classic scan during connection test. Do not terminate payload during test. May disrupt native Bluetooth; restart if restore fails.</p><button onclick=\"probe(0,1)\">Run HCI test</button> <button onclick=\"probe(0,2)\">Scan LE (15s)</button> <button onclick=\"probe(0,3)\">Test Nintendo with scan pause</button> <button onclick=\"probe(0,4)\">Read LE capabilities</button> <button onclick=\"if(confirm('Cancel a pending BLE connection, possibly owned by PS5?'))probe(0,5)\">Test Nintendo with BLE cancellation</button> <pre id=\"out\"></pre><script>async function probe(n,m){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n+\"&route=\"+m,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
+        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10F.1 - GATT discovery</h2><p>Connect native controllers first. Do not reconnect during test. Temporarily disables Classic scan during connection test. Do not terminate payload during test. May disrupt native Bluetooth; restart if restore fails.</p><button onclick=\"probe(0,1)\">Run HCI test</button> <button onclick=\"probe(0,2)\">Scan LE (15s)</button> <button onclick=\"probe(0,3)\">Test Nintendo with scan pause</button> <button onclick=\"probe(0,4)\">Read LE capabilities</button> <button onclick=\"if(confirm('Cancel a pending BLE connection, possibly owned by PS5?'))probe(0,5)\">Test Nintendo with BLE cancellation</button> <button onclick=\"if(confirm('Allow BLE cancellation and shared ACL reads?'))probe(0,6)\">Discover Nintendo GATT</button> <pre id=\"out\"></pre><script>async function probe(n,m){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n+\"&route=\"+m,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
         respond(fd, 200, "text/html; charset=utf-8", page, sizeof page - 1);
         return;
     }
@@ -427,7 +427,7 @@ static void handle(web_t *w, int fd, char *req)
     if (strcmp(method, "POST") == 0 && strncmp(path, "/api/bt_probe?function=", sizeof "/api/bt_probe?function=" - 1) == 0) {
         int function, route;
         char extra;
-        if (sscanf(path, "/api/bt_probe?function=%d&route=%d%c", &function, &route, &extra) != 2 || function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5)) {
+        if (sscanf(path, "/api/bt_probe?function=%d&route=%d%c", &function, &route, &extra) != 2 || function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5 && route != 6)) {
             respond_text(fd, 400, "{\"error\":\"invalid probe\"}");
             return;
         }
