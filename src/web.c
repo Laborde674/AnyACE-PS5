@@ -1,4 +1,5 @@
 #include "web.h"
+#include "ps5_vpad.h"
 #include "log.h"
 #include "util.h"
 
@@ -370,6 +371,28 @@ static void handle(web_t *w, int fd, char *req)
         respond(fd, 200, "text/html; charset=utf-8", (const char *)web_page_html, web_page_html_len);
         return;
     }
+    if (strcmp(method, "GET") == 0 &&
+        strcmp(path, "/motion") == 0) {
+        static const char page[] = "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>AnyACE Motion</title>\n<style>\nbody {\n    font:16px system-ui;\n    background:#15171b;\n    color:#eee;\n    padding:16px;\n}\npre {\n    white-space:pre-wrap;\n    background:#252830;\n    padding:12px;\n    border-radius:8px;\n}\nbutton {\n    padding:12px;\n    margin:4px;\n}\nsvg {\n    width:100%;\n    max-width:300px;\n}\n</style>\n\n<h2>AnyACE Motion Diagnostics</h2>\n<p>Build 8D - Original 8B motion mapping</p>\n\n<button id=\"toggle\">Pause</button>\n<button id=\"save\">Save samples</button>\n\n<pre id=\"data\">Waiting...</pre>\n\n<svg viewBox=\"0 0 300 120\">\n<g id=\"pad\">\n<rect x=\"55\" y=\"30\" width=\"190\" height=\"60\"\n      rx=\"25\" fill=\"#777\"/>\n<circle cx=\"95\" cy=\"60\" r=\"15\" fill=\"#222\"/>\n<circle cx=\"205\" cy=\"60\" r=\"15\" fill=\"#222\"/>\n</g>\n</svg>\n\n<p>Visualization uses accelerometer tilt only.</p>\n<p>API source is the selected user's controller.\nNative or virtual identity is not yet verified.</p>\n\n<script>\nlet running = true;\nlet busy = false;\nlet rows = [];\n\nconst el = id => document.getElementById(id);\n\nel('toggle').onclick = () => {\n    running = !running;\n    el('toggle').textContent =\n        running ? 'Pause' : 'Resume';\n};\n\nel('save').onclick = () => {\n    const a = document.createElement('a');\n    a.href = URL.createObjectURL(\n        new Blob(\n            [JSON.stringify(rows, null, 2)],\n            {type:'application/json'}\n        )\n    );\n    a.download = 'motion-samples.json';\n    a.click();\n    setTimeout(\n        () => URL.revokeObjectURL(a.href), 1000\n    );\n};\n\nconst fmt = a =>\n    a.map(x => x.toFixed(3)).join('  ');\n\nasync function tick() {\n    if (!running || busy) return;\n    busy = true;\n\n    try {\n        let r = await fetch('/api/motion', {\n            cache:'no-store'\n        });\n\n        if (!r.ok) throw Error(r.status);\n\n        let d = await r.json();\n\n        rows.push({\n            time:Date.now(),\n            ...d\n        });\n\n        if (rows.length > 6000) rows.shift();\n\n        el('data').textContent =\n            (d.valid ?\n                'SWITCH 2 PRO - SLOT ' + d.slot +\n                '\\n\\nRaw accel: ' + d.rawA +\n                '\\nRaw gyro: ' + d.rawG +\n                '\\n\\nSent accel (g): ' + fmt(d.sentA) +\n                '\\nSent gyro (deg/s): ' + fmt(d.sentG)\n                : 'No fresh Switch 2 data'\n            ) +\n            '\\n\\nPS5 API READBACK\\n' +\n            (d.apiConnected ?\n                'Connected' : 'Unavailable'\n            ) +\n            ' (rc ' + d.apiRc + ')' +\n            (d.apiConnected ?\n                '\\nAccel (g): ' + fmt(d.apiA) +\n                '\\nGyro (deg/s): ' + fmt(d.apiG)\n                : ''\n            );\n\n        if (d.valid) {\n            let angle = Math.atan2(\n                d.sentA[0], d.sentA[2]\n            ) * 180 / Math.PI;\n\n            el('pad').setAttribute(\n                'transform',\n                'rotate(' + angle + ' 150 60)'\n            );\n        }\n    } catch(e) {\n        el('data').textContent =\n            'Read failed: ' + e;\n    } finally {\n        busy = false;\n    }\n}\n\nsetInterval(tick, 200);\ntick();\n</script>\n";
+        respond(fd, 200,
+                "text/html; charset=utf-8",
+                page, sizeof page - 1);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 &&
+        strcmp(path, "/api/motion") == 0) {
+        char body[2048];
+        int n = vpad_motion_json(body, sizeof body);
+
+        if (n < 0 || (size_t)n >= sizeof body)
+            respond_text(fd, 400, "{}");
+        else
+            respond(fd, 200, "application/json",
+                    body, (size_t)n);
+        return;
+    }
+
     if (strncmp(path, "/api/", 5) != 0) {
         respond_text(fd, 404, "{\"error\":\"not found\"}");
         return;

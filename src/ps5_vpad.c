@@ -128,6 +128,8 @@ static mbus_bind_fn g_bind;
 static int g_ready;                         /* vpad_init succeeded */
 static int32_t g_user = -1;
 static vslot g_slot[VPAD_MAX_SLOTS];
+static ScePadData motion_sent[VPAD_MAX_SLOTS];
+static long motion_at[VPAD_MAX_SLOTS];
 static void ps_tick(long now);
 static void probe_tick(long now);
 
@@ -889,20 +891,10 @@ static void send_frame(int slot, const pad_state *st)
             static long last_motion_log = 0;
             long now = now_ms();
 
-            /* Switch 2 to Sony motion coordinates. */
-            d.acceleration[0] =
-                st->accel[0] / 4096.0f;
-            d.acceleration[1] =
-                st->accel[2] / 4096.0f;
-            d.acceleration[2] =
-                -st->accel[1] / 4096.0f;
-
-            d.angularVelocity[0] =
-                st->gyro[0] / 16.384f * DEG_TO_RAD;
-            d.angularVelocity[1] =
-                st->gyro[2] / 16.384f * DEG_TO_RAD;
-            d.angularVelocity[2] =
-                -st->gyro[1] / 16.384f * DEG_TO_RAD;
+            for (i = 0; i < 3; i++) {
+                d.acceleration[i] = st->accel[i] / 4096.0f;
+                d.angularVelocity[i] = st->gyro[i] / 16.384f * DEG_TO_RAD;
+            }
 
             if (now - last_motion_log >= 1000) {
                 last_motion_log = now;
@@ -948,6 +940,9 @@ static void send_frame(int slot, const pad_state *st)
         /* Stop feeding a device that refuses: it may not be ours any more. */
         log_line("slot %d: the virtual pad refused input, stopped feeding it", slot);
         g_slot[slot].st = VP_FAILED;
+    } else if (st->switch2_motion && st->has_motion) {
+        motion_sent[slot] = d;
+        motion_at[slot] = now_ms();
     }
 }
 
@@ -1095,4 +1090,77 @@ int vpad_read_physical(uint32_t *buttons)
     }
     *buttons = d.buttons;
     return 1;
+}
+
+/* Motion diagnostic snapshot. */
+int vpad_motion_json(char *out, size_t cap)
+{
+    int slot, rc = -1, connected = 0;
+    int32_t h = -1;
+    ScePadData d = {0};
+    const ScePadData *p = NULL;
+    const pad_state *raw = NULL;
+
+    for (slot = 0; slot < VPAD_MAX_SLOTS; slot++) {
+        if (vpad_live(slot) &&
+            g_slot[slot].last.switch2_motion &&
+            motion_at[slot] &&
+            now_ms() - motion_at[slot] < 1000) {
+            p = &motion_sent[slot];
+            raw = &g_slot[slot].last;
+            break;
+        }
+    }
+
+    if (g_ready && g_user != -1) {
+        h = physical_handle();
+        if (h >= 0) {
+            rc = scePadReadState(h, &d);
+            connected = rc == 0 && d.connected;
+        } else {
+            rc = h;
+        }
+    }
+
+    if (!connected)
+        memset(&d, 0, sizeof d);
+
+    ScePadData zero = {0};
+    pad_state empty = {0};
+    int valid = p != NULL;
+
+    if (!p) {
+        p = &zero;
+        raw = &empty;
+    }
+
+    return snprintf(out, cap,
+        "{\"valid\":%d,\"slot\":%d,"
+        "\"rawA\":[%d,%d,%d],"
+        "\"rawG\":[%d,%d,%d],"
+        "\"sentA\":[%.5f,%.5f,%.5f],"
+        "\"sentG\":[%.5f,%.5f,%.5f],"
+        "\"apiConnected\":%d,\"apiRc\":%d,"
+        "\"apiA\":[%.5f,%.5f,%.5f],"
+        "\"apiG\":[%.5f,%.5f,%.5f]}",
+        valid, valid ? slot : -1,
+        raw->accel[0],
+        raw->accel[1],
+        raw->accel[2],
+        raw->gyro[0],
+        raw->gyro[1],
+        raw->gyro[2],
+        p->acceleration[0],
+        p->acceleration[1],
+        p->acceleration[2],
+        p->angularVelocity[0]/DEG_TO_RAD,
+        p->angularVelocity[1]/DEG_TO_RAD,
+        p->angularVelocity[2]/DEG_TO_RAD,
+        connected, rc,
+        d.acceleration[0],
+        d.acceleration[1],
+        d.acceleration[2],
+        d.angularVelocity[0]/DEG_TO_RAD,
+        d.angularVelocity[1]/DEG_TO_RAD,
+        d.angularVelocity[2]/DEG_TO_RAD);
 }
