@@ -719,6 +719,15 @@ static void try_node(const char *node, long now)
         pid = UGETW(dd.idProduct);
     }
 
+    /* Leave native PS5 controllers to the system. */
+    if (vid == 0x054C &&
+        (pid == 0x0CE6 || pid == 0x0DF2)) {
+        log_line("USB: leaving native DualSense %04x:%04x to PS5", vid, pid);
+        close(fd);
+        ignore(node, now);
+        return;
+    }
+
     /* Which kind: by the interface the device presents. */
     if (find_iface(cfg, cfglen, 0xFF, 0x47, 0xD0, &lay)) {
         kind = WIRED_GIP;
