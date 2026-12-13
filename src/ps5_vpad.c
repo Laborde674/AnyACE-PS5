@@ -891,8 +891,6 @@ static void send_frame(int slot, const pad_state *st)
     d.orientation[3] = 1.0f;
     if (st->has_motion) {
         if (st->switch2_motion) {
-            static long last_motion_log = 0;
-            long now = now_ms();
 
             for (i = 0; i < 3; i++) {
                 d.acceleration[i] = st->accel[i] / 4096.0f;
@@ -908,19 +906,7 @@ static void send_frame(int slot, const pad_state *st)
                 d.angularVelocity[2] = -g;
             }
 
-            if (now - last_motion_log >= 1000) {
-                last_motion_log = now;
 
-                log_line(
-                    "SWITCH2 IMU: accel=%d,%d,%d gyro=%d,%d,%d",
-                    (int)st->accel[0],
-                    (int)st->accel[1],
-                    (int)st->accel[2],
-                    (int)st->gyro[0],
-                    (int)st->gyro[1],
-                    (int)st->gyro[2]
-                );
-            }
         } else {
             for (i = 0; i < 3; i++) {
                 d.acceleration[i] =

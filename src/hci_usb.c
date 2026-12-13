@@ -618,3 +618,63 @@ void hci_usb_inventory(void)
     }
     log_line("BT10A: inventory finished; HCI devices=%d; no HCI commands sent", found);
 }
+
+/* 10B: bounded, manually requested HCI Read Local Version probe. */
+int hci_usb_probe_second(void)
+{
+    usb_ctx *c = &g_ctx;
+    struct usb_fs_init init;
+    struct usb_device_descriptor dd;
+    struct usb_gen_descriptor gd;
+    struct usb_ctl_request req;
+    hci_function f[HCI_FUNCTIONS_MAX];
+    unsigned char cfg[1024], ev[HCI_PKT_MAX], cmd[3] = {1, 0x10, 0};
+    int n, result = 0, initialized = 0;
+    long deadline;
+    memset(c, 0, sizeof *c);
+    c->fd = open(NODE, O_RDWR);
+    if (c->fd < 0) { log_line("BT10B: open failed errno=%d", errno); return 0; }
+    memset(&gd, 0, sizeof gd);
+    gd.ugd_data = cfg; gd.ugd_maxlen = sizeof cfg; gd.ugd_config_index = 0xFF;
+    if (ioctl(c->fd, USB_GET_DEVICE_DESC, &dd) != 0 ||
+        UGETW(dd.idVendor) != 0x0e8d || UGETW(dd.idProduct) != 0x3605 ||
+        ioctl(c->fd, USB_GET_FULL_DESC, &gd) != 0) goto finish;
+    n = usb_find_hci_functions(cfg, gd.ugd_actlen < (int)sizeof cfg ? gd.ugd_actlen : (int)sizeof cfg, f);
+    if (n < 2 || f[1].iface != 3 || f[1].ep_events != 0x8c) goto finish;
+    c->iface = f[1].iface;
+    c->ev_read_len = f[1].mps_events;
+    if (c->ev_read_len < 8 || c->ev_read_len > 64) goto finish;
+    evstream_init(&c->es);
+    c->bufp[0][0] = c->buf[0]; c->lenp[0][0] = c->ev_read_len;
+    c->ep[0].ppBuffer = c->bufp[0]; c->ep[0].pLength = c->lenp[0];
+    c->ep[0].nFrames = 1; c->ep[0].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
+    memset(&init, 0, sizeof init); init.pEndpoints = c->ep; init.ep_index_max = 1;
+    if (ioctl(c->fd, USB_FS_INIT, &init) != 0) goto finish;
+    initialized = 1;
+    if (!xfer_open(c, 0, f[1].ep_events, c->ev_read_len)) goto finish;
+    c->n_event = 1;
+    if (!xfer_start(c, 0, c->ev_read_len)) goto finish;
+    memset(&req, 0, sizeof req);
+    req.ucr_data = cmd;
+    req.ucr_request.bmRequestType = 0x21; /* class, interface recipient */
+    USETW(req.ucr_request.wIndex, c->iface);
+    USETW(req.ucr_request.wLength, sizeof cmd);
+    log_line("BT10B: Read Local Version iface=3 endpoint=8c");
+    if (ioctl(c->fd, USB_DO_REQUEST, &req) != 0) { log_line("BT10B: command failed errno=%d", errno); goto finish; }
+    deadline = now_ms() + 1200;
+    while (now_ms() < deadline && !c->dead) {
+        reap(c);
+        while ((n = ring_get(&c->events, ev, sizeof ev)) > 0) {
+            if (n >= 6 && ev[0] == 0x0e && ev[3] == 1 && ev[4] == 0x10) {
+                log_line("BT10B: version response status=%u length=%d", (unsigned)ev[5], n);
+                result = ev[5] == 0; goto finish;
+            }
+        }
+        if (!c->busy[0] && !xfer_start(c, 0, c->ev_read_len)) break;
+        usleep(1000);
+    }
+finish:
+    log_line("BT10B: probe finished result=%d reads=%u events=%u errno=%d", result, c->reads_done, c->events_seen, errno);
+    if (initialized) op_close(c); else { close(c->fd); c->fd = -1; }
+    return result;
+}
