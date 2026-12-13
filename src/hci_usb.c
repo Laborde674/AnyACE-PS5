@@ -654,6 +654,8 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
 }
 
 /* Diagnostic settings are set by the synchronous web handler. */
+static int f62_disconnected, f62_delay=250, f62_continue=1, f62_retries=1, f62_steps=127;
+void hci_diag_options(int delay,int cont,int retries,int steps) { f62_delay=delay; f62_continue=cont; f62_retries=retries; f62_steps=steps; }
 static int f6_mtu=185, f6_reads=8, f6_timeout=8, f6_capture=15, f6_mask=30, f6_verbose=0;
 void hci_diag_config(int mtu,int reads,int timeout,int capture,int mask,int verbose)
 {
@@ -674,7 +676,7 @@ static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
     while(now_ms()<end && !c->dead) {
         reap(c);
         while((n=ring_get(&c->events,p,sizeof p))>0) {
-            if(n>=6 && p[0]==5 && p[2]==0 && (le16(p+3)&0xfff)==h) {log_line("BT10F6: target disconnected reason=%02x",p[5]);return -1;}
+            if(n>=6 && p[0]==5 && p[2]==0 && (le16(p+3)&0xfff)==h) {f62_disconnected=1; log_line("BT10F6: target disconnected reason=%02x",p[5]);return -1;}
         }
         while((n=ring_get(&c->acl,p,sizeof p))>0) {
             int pb,chunk;
@@ -746,6 +748,20 @@ static int f52_command(usb_ctx *c,unsigned h,const unsigned char *cmd,int len)
     }
     log_line("BT10F52: command response missing or disconnected"); return 0;
 }
+static int f62_step(usb_ctx *c,unsigned h,const unsigned char *cmd,int len,int bit,int optional)
+{
+    int i;
+    if (!(f62_steps & bit)) {log_line("BT10F62: skipped command=%02x sub=%02x",cmd[0],cmd[3]);return 1;}
+    for(i=0;i<= (optional ? f62_retries : 0);i++) {
+        if(f62_disconnected || c->dead) return 0;
+        if(f52_command(c,h,cmd,len)) {usleep((unsigned int)f62_delay*1000U);return 1;}
+        if(f62_disconnected || c->dead) return 0;
+        log_line("BT10F62: command=%02x sub=%02x missing attempt=%d",cmd[0],cmd[3],i+1);
+        usleep((unsigned int)f62_delay*1000U);
+    }
+    if(optional && f62_continue) {log_line("BT10F62: continuing after optional command timeout");return 1;}
+    return 0;
+}
 static int gatt_probe(usb_ctx *c,unsigned handle)
 {
     unsigned char rx[HCI_PKT_MAX];
@@ -759,6 +775,7 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
+    f62_disconnected=0;
     put16(mtu+1,f6_mtu);
     log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
@@ -768,13 +785,13 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     if((f6_mask&1) && !f52_subscribe(c,handle,0x0b)) return 0;
     if((f6_mask&2) && !f52_subscribe(c,handle,0x1f)) return 0;
     if(f6_mask&8) {
-    if(!f52_command(c,handle,cmd1,sizeof cmd1)) return 0;
-    if(!f52_command(c,handle,flash,sizeof flash)) return 0;
-    if(!f52_command(c,handle,cmd2,sizeof cmd2)) return 0;
-    if(!f52_command(c,handle,led,sizeof led)) return 0;
-    if(!f52_command(c,handle,mask,sizeof mask)) return 0;
-    if(!f52_command(c,handle,ready,sizeof ready)) return 0;
-    if(!f52_command(c,handle,features,sizeof features)) return 0;
+    if(!f62_step(c,handle,cmd1,sizeof cmd1,1,0)) return 0;
+    if(!f62_step(c,handle,flash,sizeof flash,2,1)) return 0;
+    if(!f62_step(c,handle,cmd2,sizeof cmd2,4,0)) return 0;
+    if(!f62_step(c,handle,led,sizeof led,8,1)) return 0;
+    if(!f62_step(c,handle,mask,sizeof mask,16,0)) return 0;
+    if(!f62_step(c,handle,ready,sizeof ready,32,0)) return 0;
+    if(!f62_step(c,handle,features,sizeof features,64,0)) return 0;
     }
     if(f6_mask&4) {
         if(f5_exchange(c,handle,rate,sizeof rate,rx,0x13)!=1) return 0;
@@ -907,6 +924,7 @@ retry_create:
                         log_line("BT10F43: enabling %d ACL reads for verified target",c->n_acl);
                         keep_reads_pending(c);
                         gatt_ok=gatt_probe(c,handle);
+                        if(f62_disconnected) {log_line("BT10F62: target already disconnected; no cleanup command");return 0;}
                     }
                     put16(disc,handle); disc[2]=0x13;
                     /* Release only the verified target connection. */
