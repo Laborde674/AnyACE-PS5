@@ -71,6 +71,8 @@
 #define RM_ICON_FLAG STATE_DIR "/remove_icon"      /* take it out, once */
 #define PAIR_SECONDS 60
 
+#define ANYACE_WIRED_ONLY 1
+
 #define OPEN_TRIES      5       /* opening Bluetooth: 5 tries, 3 s apart */
 #define RAISED_TRIES    2       /* ... the first two with raised credentials */
 
@@ -545,7 +547,14 @@ int main(void)
                  "Virtual pads cannot be created on this system (see the log). Bluetooth was not touched.");
         notify("AnyACE: virtual pads cannot be created.\nSee the menu or the log. Bluetooth was not touched");
     } else {
-        bt_begin();
+        if (ANYACE_WIRED_ONLY) {
+            g_bt_state = WEB_BT_FAILED;
+            snprintf(g_bt_reason, sizeof g_bt_reason,
+                     "Bluetooth disabled: wired-only mode");
+            log_line("WIRED ONLY: leaving Bluetooth to PS5");
+        } else {
+            bt_begin();
+        }
         usb_pads_start(&k_usb_events, USB_FIRST_SLOT, BT_CHIP_NODE, STATE_DIR "/maps", gip_keepalive_seconds());
     }
 
@@ -575,11 +584,11 @@ int main(void)
         }
 
         /* The Bluetooth: tries, loss, and the menu's retry button. */
-        if (g_bt_state == WEB_BT_TRYING && now >= g_bt_next) bt_try(now);
+        if (!ANYACE_WIRED_ONLY && g_bt_state == WEB_BT_TRYING && now >= g_bt_next) bt_try(now);
         if (g_host && host_transport_lost(g_host)) bt_lost("no answer from the chip");
         if (g_retry) {
             g_retry = 0;
-            if (g_vpad_ok && g_bt_state == WEB_BT_FAILED) {
+            if (!ANYACE_WIRED_ONLY && g_vpad_ok && g_bt_state == WEB_BT_FAILED) {
                 log_line("retrying Bluetooth at the user's request");
                 bt_begin();
             } else {
