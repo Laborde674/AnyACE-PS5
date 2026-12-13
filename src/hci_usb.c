@@ -205,7 +205,7 @@ static int reap(usb_ctx *c)
         if (done.ep_index == X_ACL_OUT || done.ep_index == X_ACL_OUT2) {
             if (c->ep[done.ep_index].status)
                 log_line("usb: ACL out status %u", (unsigned)c->ep[done.ep_index].status);
-            else if (!c->out_done_logged) {
+            else {
                 c->out_done_logged = 1;
                 log_line("usb: first ACL packet written on endpoint %#x",
                          done.ep_index == X_ACL_OUT ? c->ep_acl_out : c->ep_acl_out2);
@@ -656,6 +656,9 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
 /* Diagnostic settings are set by the synchronous web handler. */
 static int f62_disconnected, f62_delay=250, f62_continue=1, f62_retries=1, f62_steps=127;
 void hci_diag_options(int delay,int cont,int retries,int steps) { f62_delay=delay; f62_continue=cont; f62_retries=retries; f62_steps=steps; }
+static int f7_mode, f7_settle, f7_clean, f7_block;
+void hci_diag_transport(int mode,int settle) { f7_mode=mode; f7_settle=settle; }
+int hci_diag_clean(void) { return f7_clean; }
 static int f6_mtu=185, f6_reads=8, f6_timeout=8, f6_capture=15, f6_mask=30, f6_verbose=0;
 void hci_diag_config(int mtu,int reads,int timeout,int capture,int mask,int verbose)
 {
@@ -871,6 +874,31 @@ static int gatt_probe(usb_ctx *c,unsigned handle)
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
     f62_disconnected=0; f63_raw_count=0; f64_target=f64_other=f64_pro=f64_common=0;
+    if(f7_settle) {
+        long until=now_ms()+f7_settle;
+        log_line("BT10F7: settling %d ms",f7_settle);
+        while(now_ms()<until && !c->dead) {
+            if(f5_receive(c,handle,rx,sizeof rx,until)<0) return 0;
+        }
+        if(c->dead) return 0;
+    }
+    if(f7_mode) {
+        const unsigned char rd[]={0x0a,0x0f,0};
+        const unsigned char find[]={4,0x0f,0,0x0f,0};
+        const unsigned char svc[]={0x10,1,0,0xff,0xff,0,0x28};
+        const unsigned char chr[]={8,8,0,0x2a,0,3,0x28};
+        log_line("BT10F7: transport mode=%d mtu=%d",f7_mode,f6_mtu);
+        if(f6_mtu>23) {
+            put16(mtu+1,f6_mtu);
+            if(f5_exchange(c,handle,mtu,sizeof mtu,rx,3)!=3) return 0;
+        }
+        if(f7_mode==1) n=f5_exchange(c,handle,rd,sizeof rd,rx,0x0b);
+        else if(f7_mode==2) n=f5_exchange(c,handle,find,sizeof find,rx,5);
+        else if(f7_mode==3) n=f5_exchange(c,handle,svc,sizeof svc,rx,0x11);
+        else n=f5_exchange(c,handle,chr,sizeof chr,rx,9);
+        log_line("BT10F7: transport response length=%d",n);
+        return n>0;
+    }
     if(f62_steps&8192) return f66_bluez(c,handle);
     put16(mtu+1,f6_mtu);
     log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
@@ -1082,7 +1110,7 @@ retry_create:
                         reap(c);
                         while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                             if (n>=6 && ev[0]==5 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
-                                log_line("BT10E: target disconnected cleanly"); return gatt_ok;
+                                f7_clean=1; log_line("BT10E: target disconnected cleanly"); return gatt_ok;
                             }
                         }
                         keep_reads_pending(c); usleep(1000);
@@ -1195,6 +1223,9 @@ int hci_usb_probe(int function, int route)
     unsigned char cfg[1024], ev[HCI_PKT_MAX];
     int i, n, initialized = 0, result = 0, attempt;
     if (function != 0 || (route != 1 && route != 2 && route != 3 && route != 4 && route != 5 && route != 6)) return 0;
+    f7_clean=0;
+    if(route>=3 && f7_block) { log_line("BT10F7: restart required before further connection tests"); return 0; }
+    if(route==3 || route==5 || route==6) f7_block=1;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
     if (c->fd < 0) return 0;
@@ -1286,5 +1317,6 @@ finish:
         }
         op_close(c);
     } else { close(c->fd); c->fd = -1; }
+    if(f7_clean) f7_block=0;
     return result;
 }
