@@ -671,9 +671,10 @@ static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
         }
         while((n=ring_get(&c->acl,p,sizeof p))>0) {
             int len;
-            if(n<9 || (le16(p)&0xfff)!=h || ((le16(p)>>12)&3)==1 || le16(p+6)!=4) continue;
+            if(n<4 || (le16(p)&0xfff)!=h) continue;
+            if(n<9 || ((le16(p)>>12)&3)==1 || le16(p+6)!=4) {log_line("BT10F52: target ACL rejected n=%d flags=%04x",n,le16(p));continue;}
             len=le16(p+4);
-            if(len<1 || len>cap || n!=len+8 || le16(p+2)!=(unsigned)(len+4)) continue;
+            if(len<1 || len>cap || n!=len+8 || le16(p+2)!=(unsigned)(len+4)) {log_line("BT10F52: target ACL length rejected n=%d len=%d",n,len);continue;}
             memcpy(out,p+8,(size_t)len); return len;
         }
         keep_reads_pending(c); usleep(1000);
@@ -691,37 +692,68 @@ static int f5_exchange(usb_ctx *c,unsigned h,const unsigned char *req,int len,un
     }
     log_line("BT10F5: request=%02x timeout or disconnect",req[0]);return 0;
 }
+static int f52_subscribe(usb_ctx *c,unsigned h,unsigned d)
+{
+    unsigned char rx[HCI_PKT_MAX];
+    unsigned char req[]={4,(unsigned char)d,0,(unsigned char)d,0};
+    unsigned char wr[]={0x12,(unsigned char)d,0,1,0};
+    int n=f5_exchange(c,h,req,sizeof req,rx,5);
+    if(n!=6 || rx[1]!=1 || le16(rx+2)!=d || le16(rx+4)!=0x2902) return 0;
+    if(f5_exchange(c,h,wr,sizeof wr,rx,0x13)!=1) return 0;
+    log_line("BT10F52: CCCD %04x verified and enabled",d); return 1;
+}
+static void f52_log(const unsigned char *rx,int n)
+{
+    char hex[385]; int i,lim=n<128?n:128;
+    if(lim<1) return;
+    for(i=0;i<lim;i++) snprintf(hex+3*i,4,"%02x ",rx[i]);
+    log_line("BT10F52: ATT len=%d raw=%s",n,hex);
+}
+static int f52_command(usb_ctx *c,unsigned h,const unsigned char *cmd,int len)
+{
+    unsigned char tx[64]={0x52,0x16,0},rx[HCI_PKT_MAX];
+    long end; int n;
+    if(len<8 || len>28) return 0;
+    memcpy(tx+36,cmd,(size_t)len);
+    log_line("BT10F52: command=%02x sub=%02x",cmd[0],cmd[3]);
+    if(!f5_send(c,h,tx,36+len)) return 0;
+    end=now_ms()+2500;
+    while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
+        f52_log(rx,n);
+        if(n>=26 && rx[0]==0x1b && le16(rx+1)==0x1e && rx[18]==cmd[0] && rx[21]==cmd[3]) {
+            log_line("BT10F52: matching command response"); return 1;
+        }
+    }
+    log_line("BT10F52: command response missing or disconnected"); return 0;
+}
 static int gatt_probe(usb_ctx *c,unsigned handle)
 {
     unsigned char rx[HCI_PKT_MAX];
-    const unsigned char mtu[]={2, 185,0};
-    const unsigned char desc[]={4,0x0b,0,0x0b,0};
-    const unsigned char enable[]={0x12,0x0b,0,1,0};
-    int n,count=0; long end;
-    log_line("BT10F51: using previously verified Nintendo handles; skipping service discovery");
-    log_line("BT10F51: requesting MTU 185");
+    const unsigned char mtu[]={2,185,0};
+    const unsigned char cmd1[]={7,0x91,1,1,0,0,0,0};
+    const unsigned char cmd2[]={0x16,0x91,1,1,0,0,0,0};
+    const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
+    const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
+    int n,common=0,pro=0,other=0; long end;
+    log_line("BT10F52: cached handles; requesting MTU 185");
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
-    if(n!=3 || le16(rx+1)<66) {log_line("BT10F5: MTU insufficient or unconfirmed");return 0;}
-    log_line("BT10F5: peer MTU=%u",le16(rx+1));
-    log_line("BT10F51: verifying input CCCD 000b");
-    n=f5_exchange(c,handle,desc,sizeof desc,rx,5);
-    if(n!=6 || rx[1]!=1 || le16(rx+2)!=0x0b || le16(rx+4)!=0x2902) {log_line("BT10F51: input CCCD not verified; stop and use discovery build");return 0;}
-    log_line("BT10F5: input CCCD 000b verified");
-    n=f5_exchange(c,handle,enable,sizeof enable,rx,0x13);
-    if(n!=1) return 0;
-    log_line("BT10F5: common input enabled; move sticks and press buttons for 15 seconds");
+    if(n!=3 || le16(rx+1)<66) return 0;
+    log_line("BT10F52: peer MTU=%u",le16(rx+1));
+    if(!f52_subscribe(c,handle,0x1f)) return 0;
+    if(!f52_command(c,handle,cmd1,sizeof cmd1)) return 0;
+    if(!f52_command(c,handle,cmd2,sizeof cmd2)) return 0;
+    if(!f52_command(c,handle,mask,sizeof mask)) return 0;
+    if(!f52_command(c,handle,features,sizeof features)) return 0;
+    if(!f52_subscribe(c,handle,0x0f)) return 0;
+    log_line("BT10F52: Pro input enabled; capturing for 15 seconds");
     end=now_ms()+15000;
     while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
-        if(n>=4 && rx[0]==0x1b && le16(rx+1)==0x0a) {
-            if(count<20 || count%250==0) {
-                char hex[385]; int i,lim=n-3<128?n-3:128;
-                for(i=0;i<lim;i++) snprintf(hex+3*i,4,"%02x ",rx[3+i]);
-                log_line("BT10F5: input #%d len=%d raw=%s",count+1,n-3,hex);
-            }
-            count++;
-        }
+        if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0e) {pro++; if(pro<=20 || pro%250==0) f52_log(rx,n);}
+        else if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0a) {common++; if(common<=20 || common%250==0) f52_log(rx,n);}
+        else {other++; if(other<=20) f52_log(rx,n);}
     }
-    log_line("BT10F5: input notifications=%d",count);return count>0;
+    log_line("BT10F52: notifications pro=%d common=%d other=%d",pro,common,other);
+    return pro+common>0;
 }
 
 static int scan_discover(usb_ctx *c, int connect)
