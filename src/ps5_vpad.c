@@ -128,6 +128,9 @@ static mbus_bind_fn g_bind;
 static int g_ready;                         /* vpad_init succeeded */
 static int32_t g_user = -1;
 static vslot g_slot[VPAD_MAX_SLOTS];
+static int motion_mapping;
+void vpad_motion_mapping(int mode) { motion_mapping = mode != 0; }
+static int motion_sent_mapping[VPAD_MAX_SLOTS];
 static ScePadData motion_sent[VPAD_MAX_SLOTS];
 static long motion_at[VPAD_MAX_SLOTS];
 static void ps_tick(long now);
@@ -896,6 +899,15 @@ static void send_frame(int slot, const pad_state *st)
                 d.angularVelocity[i] = st->gyro[i] / 16.384f * DEG_TO_RAD;
             }
 
+            if (motion_mapping) {
+                float a = d.acceleration[1];
+                float g = d.angularVelocity[1];
+                d.acceleration[1] = d.acceleration[2];
+                d.acceleration[2] = -a;
+                d.angularVelocity[1] = d.angularVelocity[2];
+                d.angularVelocity[2] = -g;
+            }
+
             if (now - last_motion_log >= 1000) {
                 last_motion_log = now;
 
@@ -942,6 +954,7 @@ static void send_frame(int slot, const pad_state *st)
         g_slot[slot].st = VP_FAILED;
     } else if (st->switch2_motion && st->has_motion) {
         motion_sent[slot] = d;
+        motion_sent_mapping[slot] = motion_mapping;
         motion_at[slot] = now_ms();
     }
 }
@@ -1135,7 +1148,7 @@ int vpad_motion_json(char *out, size_t cap)
     }
 
     return snprintf(out, cap,
-        "{\"valid\":%d,\"slot\":%d,"
+        "{\"valid\":%d,\"slot\":%d,\"mapping\":%d,\"sentMapping\":%d,"
         "\"rawA\":[%d,%d,%d],"
         "\"rawG\":[%d,%d,%d],"
         "\"sentA\":[%.5f,%.5f,%.5f],"
@@ -1144,6 +1157,7 @@ int vpad_motion_json(char *out, size_t cap)
         "\"apiA\":[%.5f,%.5f,%.5f],"
         "\"apiG\":[%.5f,%.5f,%.5f]}",
         valid, valid ? slot : -1,
+        motion_mapping, valid ? motion_sent_mapping[slot] : -1,
         raw->accel[0],
         raw->accel[1],
         raw->accel[2],
