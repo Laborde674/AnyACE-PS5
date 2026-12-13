@@ -619,7 +619,7 @@ void hci_usb_inventory(void)
     log_line("BT10A: inventory finished; HCI devices=%d; no HCI commands sent", found);
 }
 
-/* 10B: bounded, manually requested HCI Read Local Version probe. */
+/* 10B.3: bounded passive or active event monitoring. */
 int hci_usb_probe(int function, int route)
 {
     usb_ctx *c = &g_ctx;
@@ -629,19 +629,19 @@ int hci_usb_probe(int function, int route)
     struct usb_ctl_request req;
     hci_function f[HCI_FUNCTIONS_MAX];
     unsigned char cfg[1024], ev[HCI_PKT_MAX], cmd[3] = {1, 0x10, 0};
-    int n, result = 0, initialized = 0, last_poll_error = -1;
+    int n, result = 0, initialized = 0, last_poll_error = -1, submissions = 0;
     if (function < 0 || function > 1 || route < 0 || route > 2) return 0;
     long deadline;
     memset(c, 0, sizeof *c);
     c->fd = open(NODE, O_RDWR);
-    if (c->fd < 0) { log_line("BT10B2: open failed errno=%d", errno); return 0; }
+    if (c->fd < 0) { log_line("BT10B3: open failed errno=%d", errno); return 0; }
     memset(&gd, 0, sizeof gd);
     gd.ugd_data = cfg; gd.ugd_maxlen = sizeof cfg; gd.ugd_config_index = 0xFF;
     if (ioctl(c->fd, USB_GET_DEVICE_DESC, &dd) != 0 ||
         UGETW(dd.idVendor) != 0x0e8d || UGETW(dd.idProduct) != 0x3605 ||
         ioctl(c->fd, USB_GET_FULL_DESC, &gd) != 0) goto finish;
     n = usb_find_hci_functions(cfg, gd.ugd_actlen < (int)sizeof cfg ? gd.ugd_actlen : (int)sizeof cfg, f);
-    if (n <= function || f[function].iface != (function ? 3 : 0) || f[function].ep_events != (function ? 0x8c : 0x81)) { log_line("BT10B2: unexpected descriptor function=%d", function); goto finish; }
+    if (n <= function || f[function].iface != (function ? 3 : 0) || f[function].ep_events != (function ? 0x8c : 0x81)) { log_line("BT10B3: unexpected descriptor function=%d", function); goto finish; }
     c->iface = f[function].iface;
     c->ev_read_len = f[function].mps_events;
     if (c->ev_read_len < 8 || c->ev_read_len > 64) goto finish;
@@ -650,45 +650,61 @@ int hci_usb_probe(int function, int route)
     c->ep[0].ppBuffer = c->bufp[0]; c->ep[0].pLength = c->lenp[0];
     c->ep[0].nFrames = 1; c->ep[0].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
     memset(&init, 0, sizeof init); init.pEndpoints = c->ep; init.ep_index_max = 1;
-    if (ioctl(c->fd, USB_FS_INIT, &init) != 0) { log_line("BT10B2: USB_FS_INIT failed errno=%d", errno); goto finish; }
+    if (ioctl(c->fd, USB_FS_INIT, &init) != 0) { log_line("BT10B3: USB_FS_INIT failed errno=%d", errno); goto finish; }
     initialized = 1;
-    if (!xfer_open(c, 0, f[function].ep_events, c->ev_read_len)) { log_line("BT10B2: USB_FS_OPEN failed"); goto finish; }
+    if (!xfer_open(c, 0, f[function].ep_events, c->ev_read_len)) { log_line("BT10B3: USB_FS_OPEN failed"); goto finish; }
     c->n_event = 1;
-    if (!xfer_start(c, 0, c->ev_read_len)) { log_line("BT10B2: USB_FS_START failed"); goto finish; }
+    if (!xfer_start(c, 0, c->ev_read_len)) { log_line("BT10B3: USB_FS_START failed"); goto finish; }
+    submissions++;
+    log_line("BT10B3: function=%d mode=%d initial read submitted length=%d", function, route, c->ev_read_len);
+    if (route == 1) {
     memset(&req, 0, sizeof req);
     req.ucr_data = cmd;
     req.ucr_request.bmRequestType = route == 1 ? 0x21 : 0x20;
     USETW(req.ucr_request.wIndex, route == 0 ? 0 : c->iface);
     USETW(req.ucr_request.wLength, sizeof cmd);
-    log_line("BT10B2: function=%d route=%d type=%02x index=%d Read Local Version iface=%d endpoint=%02x", function, route, route == 1 ? 0x21 : 0x20, route == 0 ? 0 : c->iface, c->iface, f[function].ep_events);
-    if (ioctl(c->fd, USB_DO_REQUEST, &req) != 0) { log_line("BT10B2: command failed errno=%d", errno); goto finish; }
-    log_line("BT10B2: USB_DO_REQUEST succeeded");
+    log_line("BT10B3: function=%d route=%d type=%02x index=%d Read Local Version iface=%d endpoint=%02x", function, route, route == 1 ? 0x21 : 0x20, route == 0 ? 0 : c->iface, c->iface, f[function].ep_events);
+    if (ioctl(c->fd, USB_DO_REQUEST, &req) != 0) { log_line("BT10B3: command failed errno=%d", errno); goto finish; }
+    log_line("BT10B3: USB_DO_REQUEST succeeded");
+    } else {
+        log_line("BT10B3: passive mode; no HCI command sent");
+    }
     deadline = now_ms() + 3000;
     while (now_ms() < deadline && !c->dead) {
         int poll_error;
         errno = 0;
-        reap(c);
+        {
+            unsigned before = c->reads_done;
+            reap(c);
+            if (c->reads_done != before)
+                log_line("BT10B3: completion count=%u status=%u frames=%u length=%u busy=%d", c->reads_done, (unsigned)c->ep[0].status, (unsigned)c->ep[0].aFrames, (unsigned)c->lenp[0][0], (int)c->busy[0]);
+        }
         poll_error = errno;
         if (poll_error != last_poll_error) {
-            log_line("BT10B2: USB_FS_COMPLETE drain ended errno=%d (may mean no completion pending)", poll_error);
+            log_line("BT10B3: USB_FS_COMPLETE drain ended errno=%d (may mean no completion pending)", poll_error);
             last_poll_error = poll_error;
         }
         while ((n = ring_get(&c->events, ev, sizeof ev)) > 0) {
             char hex[HCI_PKT_MAX * 3 + 1];
             int j;
             for (j = 0; j < n; j++) snprintf(hex + j * 3, 4, "%02x ", ev[j]);
-            log_line("BT10B2: event length=%d", n);
-            for (j = 0; j < n; j += 16) log_line("BT10B2: event offset=%d %.48s", j, hex + j * 3);
-            if (n >= 6 && ev[0] == 0x0e && ev[3] == 1 && ev[4] == 0x10) {
-                log_line("BT10B2: version response status=%u length=%d", (unsigned)ev[5], n);
+            log_line("BT10B3: event length=%d", n);
+            for (j = 0; j < n; j += 16) log_line("BT10B3: event offset=%d %.48s", j, hex + j * 3);
+            if (route == 1 && n >= 6 && ev[0] == 0x0e && ev[3] == 1 && ev[4] == 0x10) {
+                log_line("BT10B3: version response status=%u length=%d", (unsigned)ev[5], n);
                 result = ev[5] == 0; goto finish;
             }
         }
-        if (!c->busy[0] && !xfer_start(c, 0, c->ev_read_len)) break;
+        if (!c->busy[0]) {
+            if (!xfer_start(c, 0, c->ev_read_len)) { log_line("BT10B3: rearm failed"); break; }
+            submissions++;
+            log_line("BT10B3: rearm succeeded submission=%d", submissions);
+        }
         usleep(1000);
     }
 finish:
-    log_line("BT10B2: function=%d route=%d finished result=%d reads=%u events=%u", function, route, result, c->reads_done, c->events_seen);
+    log_line("BT10B3: submissions=%d pending=%d", submissions, (int)c->busy[0]);
+    log_line("BT10B3: function=%d route=%d finished result=%d reads=%u events=%u", function, route, result, c->reads_done, c->events_seen);
     if (initialized) op_close(c); else { close(c->fd); c->fd = -1; }
     return result;
 }
