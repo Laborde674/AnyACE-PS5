@@ -722,6 +722,14 @@ static int switch2_parse_common(
     st->r2 = (b & PAD_R2) ? 255 : 0;
     st->buttons = b;
 
+    st->has_motion = 0;
+    st->switch2_motion = 0;
+
+    if (n >= 61) {
+        read_motion(r + 55, r + 49, st);
+        st->switch2_motion = 1;
+    }
+
     return PARSE_OK;
 }
 
@@ -740,6 +748,9 @@ static int switch2_parse(
 
     if (n < 12 || r[0] != 0x09)
         return PARSE_NONE;
+
+    st->has_motion = 0;
+    st->switch2_motion = 0;
 
     /* Face buttons and right controls */
     if (r[3] & 0x01) b |= PAD_CROSS;

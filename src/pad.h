@@ -34,6 +34,7 @@ typedef struct {
 
     uint8_t  has_motion;            /* raw sensor counts, as the pad sends them */
     int16_t  gyro[3], accel[3];
+    uint8_t  switch2_motion;
 
     uint8_t  has_touch;
     struct { uint8_t down; uint16_t x, y; } touch[2];
