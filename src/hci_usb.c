@@ -642,7 +642,7 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
 }
 
 /* Bounded read-only ATT discovery, default MTU 23. */
-static int gatt_probe(usb_ctx *c, unsigned handle)
+static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi)
 {
     unsigned start=1;
     int count=0, found=0, round;
@@ -694,7 +694,7 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
                     last=finish; count++;
                     log_line("BT10F3: service %04x-%04x UUID bytes=%d",first,finish,size-4);
                     if (size==20 && !memcmp(pkt+off+4,uuid,16)) {
-                        found=1; log_line("BT10F3: Nintendo proprietary service verified");
+                        found=1; *lo=first; *hi=finish; log_line("BT10F3: Nintendo proprietary service verified");
                     }
                 }
                 start=last+1; got=1; break;
@@ -705,6 +705,71 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
     }
     log_line("BT10F3: services=%d Nintendo=%d",count,found);
     return found && start>0xffff;
+}
+
+
+/* Read-only characteristic declarations and attribute UUID enumeration. */
+static int gatt_attributes(usb_ctx *c, unsigned handle, unsigned lo, unsigned hi, int info)
+{
+    unsigned start=lo;
+    int count=0, round;
+    for (round=0; round<64 && start<=hi && !c->dead; round++) {
+        unsigned char req[15], pkt[HCI_PKT_MAX];
+        int plen=info?5:7, n, got=0;
+        long end;
+        put16(req,handle&0xfff); put16(req+2,plen+4);
+        put16(req+4,plen); put16(req+6,4);
+        req[8]=info?0x04:0x08; put16(req+9,start); put16(req+11,hi);
+        if (!info) put16(req+13,0x2803);
+        log_line("BT10F4: %s request %04x-%04x",info?"attribute":"characteristic",start,hi);
+        if (!op_acl_send(c,req,plen+8)) return 0;
+        end=now_ms()+5000;
+        while (now_ms()<end && !c->dead && !got) {
+            unsigned char ev[HCI_PKT_MAX];
+            reap(c);
+            while (ring_get(&c->events,ev,sizeof ev)>0) { }
+            while ((n=ring_get(&c->acl,pkt,sizeof pkt))>0) {
+                int len,size,off;
+                unsigned last=0;
+                if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
+                len=le16(pkt+4);
+                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=(unsigned)(len+4)) continue;
+                if (pkt[8]==1 && len==5 && pkt[9]==req[8]) {
+                    log_line("BT10F4: %s end error=%02x count=%d",info?"attribute":"characteristic",pkt[12],count);
+                    return pkt[12]==0x0a && count>0;
+                }
+                if (pkt[8]!=(info?0x05:0x09) || len<2) continue;
+                if (info) { if (pkt[9]!=1 && pkt[9]!=2) return 0; size=pkt[9]==1?4:18; }
+                else { size=pkt[9]; if (size!=7 && size!=21) return 0; }
+                if (len<=2 || (len-2)%size) return 0;
+                for (off=10; off+size<=n; off+=size) {
+                    unsigned h=le16(pkt+off);
+                    int u=info?2:5, j;
+                    char hex[33];
+                    if (h<start || h>hi || (last && h<=last)) return 0;
+                    for (j=0;j<size-u;j++) { unsigned b=pkt[off+size-1-j]; const char *digits="0123456789abcdef"; hex[2*j]=digits[b>>4]; hex[2*j+1]=digits[b&15]; }
+                    hex[2*j]=0;
+                    if (info) log_line("BT10F4: attribute handle=%04x UUID=%s",h,hex);
+                    else log_line("BT10F4: characteristic declaration=%04x value=%04x properties=%02x UUID=%s",h,le16(pkt+off+3),pkt[off+2],hex);
+                    last=h; count++;
+                }
+                start=last+1; got=1; break;
+            }
+            keep_reads_pending(c); usleep(1000);
+        }
+        if (!got) { log_line("BT10F4: discovery timeout"); return 0; }
+    }
+    log_line("BT10F4: %s count=%d",info?"attribute":"characteristic",count);
+    return count>0 && start>hi;
+}
+static int gatt_probe(usb_ctx *c, unsigned handle)
+{
+    unsigned lo=0, hi=0;
+    if (!gatt_services(c,handle,&lo,&hi) || !lo || hi<lo) return 0;
+    if (!gatt_attributes(c,handle,lo,hi,0)) return 0;
+    if (!gatt_attributes(c,handle,lo,hi,1)) return 0;
+    log_line("BT10F4: Nintendo characteristic and attribute discovery complete");
+    return 1;
 }
 
 static int scan_discover(usb_ctx *c, int connect)
