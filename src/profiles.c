@@ -634,9 +634,105 @@ static int switch_init(void *ctx, int step, const pad_output *o, uint8_t *b, int
 
 /* ---- the table --------------------------------------------------------- */
 
+
+/* Nintendo Switch 2 Pro Controller */
+
+static const uint16_t switch2_ids[][2] = {
+    { 0x057E, 0x2069 },
+};
+
+static uint8_t switch2_axis(int v, int invert)
+{
+    int s = v - 2048;
+
+    /* Initial deadzone for uncalibrated sticks. */
+    if (s >= -160 && s <= 160)
+        return 128;
+
+    if (s > 0)
+        s -= 160;
+    else
+        s += 160;
+
+    s = s * 127 / 1440;
+
+    if (invert)
+        s = -s;
+
+    s += 128;
+
+    return (uint8_t)(
+        s < 0 ? 0 : s > 255 ? 255 : s
+    );
+}
+
+static void switch2_stick(
+    const uint8_t *p,
+    uint8_t *x,
+    uint8_t *y)
+{
+    *x = switch2_axis(
+        p[0] | ((p[1] & 0x0F) << 8), 0
+    );
+
+    *y = switch2_axis(
+        (p[1] >> 4) | (p[2] << 4), 1
+    );
+}
+
+static int switch2_parse(
+    void *ctx,
+    const uint8_t *r,
+    int n,
+    pad_state *st)
+{
+    uint32_t b = 0;
+
+    (void)ctx;
+
+    if (n < 12 || r[0] != 0x09)
+        return PARSE_NONE;
+
+    /* Face buttons and right controls */
+    if (r[3] & 0x01) b |= PAD_CROSS;
+    if (r[3] & 0x02) b |= PAD_CIRCLE;
+    if (r[3] & 0x04) b |= PAD_SQUARE;
+    if (r[3] & 0x08) b |= PAD_TRIANGLE;
+    if (r[3] & 0x10) b |= PAD_R1;
+    if (r[3] & 0x20) b |= PAD_R2;
+    if (r[3] & 0x40) b |= PAD_OPTIONS;
+    if (r[3] & 0x80) b |= PAD_R3;
+
+    /* D-pad and left controls */
+    if (r[4] & 0x01) b |= PAD_DOWN;
+    if (r[4] & 0x02) b |= PAD_RIGHT;
+    if (r[4] & 0x04) b |= PAD_LEFT;
+    if (r[4] & 0x08) b |= PAD_UP;
+    if (r[4] & 0x10) b |= PAD_L1;
+    if (r[4] & 0x20) b |= PAD_L2;
+    if (r[4] & 0x40) b |= PAD_CREATE;
+    if (r[4] & 0x80) b |= PAD_L3;
+
+    /* System buttons */
+    if (r[5] & 0x01) b |= PAD_PS;
+    if (r[5] & 0x02) b |= PAD_TOUCHPAD;
+
+    switch2_stick(r + 6, &st->lx, &st->ly);
+    switch2_stick(r + 9, &st->rx, &st->ry);
+
+    st->l2 = (b & PAD_L2) ? 255 : 0;
+    st->r2 = (b & PAD_R2) ? 255 : 0;
+    st->buttons = b;
+
+    return PARSE_OK;
+}
+
 #define IDS(t) t, (int)(sizeof t / sizeof t[0])
 
 static const pad_profile k_profiles[] = {
+    { "Switch 2 Pro", IDS(switch2_ids),
+      switch2_parse, NULL, NULL, 0, 0, NULL },
+
     { "DualShock 4", IDS(ds4_ids),    ds4_parse,    ds4_output,  ds4_init,    1, 0, NULL },
     { "DualSense",   IDS(ds5_ids),    ds5_parse,    ds5_output,  ds5_init,    1, 0, NULL },
     { "Xbox",        IDS(xbox_ids),   xbox_parse,   xbox_output, NULL,        0, 0, xbox_setup },

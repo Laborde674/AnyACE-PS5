@@ -729,7 +729,7 @@ static void try_node(const char *node, long now)
     } else if (find_iface(cfg, cfglen, 0x03, 0x00, -1, &lay) || find_iface(cfg, cfglen, 0x03, -1, 0x00, &lay)) {
         kind = WIRED_HID;
         model = usb_quirks_model(vid, pid);
-        if (model != USBPAD_HID) prof = profile_find((uint16_t)vid, (uint16_t)pid);
+        if (model != USBPAD_HID || (vid == 0x057E && pid == 0x2069)) prof = profile_find((uint16_t)vid, (uint16_t)pid);
         if (!prof) {
             /* Anything else: a game pad if its report descriptor says so. */
             int dlen = read_report_descriptor(fd, &lay, desc, (int)sizeof desc);
