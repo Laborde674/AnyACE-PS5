@@ -690,26 +690,40 @@ static int scan_discover(usb_ctx *c, int connect)
     stopped = scan_cmd(c, 0x200c, disable, sizeof disable);
     log_line("BT10D: reports=%d stop_confirmed=%d", reports, stopped);
     if (!connect) return stopped && reports > 0;
-    if (!stopped || !found) { log_line("BT10E: target not verified or scan stop failed"); return 0; }
+    if (!stopped || !found) { log_line("BT10E2: target not verified or scan stop failed"); return 0; }
     {
-        unsigned char cp[25] = {0x60,0,0x30,0,0,0,0,0,0,0,0,0,0,0x18,0,0x28,0,0,0,0xc8,0,0,0,0,0};
+        /* Extended Create Connection: public own/peer address, direct target,
+         * initiating PHY 1M, one 16-byte PHY parameter block. */
+        unsigned char cp[26] = {0,0,0,0,0,0,0,0,0,1,
+                                0x60,0,0x30,0,0x18,0,0x28,0,
+                                0,0,0xc8,0,0,0,0,0};
         int accepted = 0;
-        memcpy(cp+6,target,6);
-        log_line("BT10E: connecting to verified Nintendo target");
-        if (!op_cmd(c,0x200d,cp,sizeof cp)) return 0;
+        memcpy(cp+3,target,6);
+        log_line("BT10E2: connecting to verified Nintendo target via opcode=2043 PHY=1M");
+        if (!op_cmd(c,0x2043,cp,sizeof cp)) return 0;
         end = now_ms()+10000;
         while (now_ms()<end && !c->dead) {
             reap(c);
             while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
-                if (n>=6 && ev[0]==0x0f && ev[4]==0x0d && ev[5]==0x20) {
-                    log_line("BT10E: create status=%u",ev[2]);
+                if (n>=6 && ev[0]==0x0f && ev[4]==0x43 && ev[5]==0x20) {
+                    log_line("BT10E2: create status=%u raw=%02x %02x %02x %02x %02x %02x",ev[2],ev[0],ev[1],ev[2],ev[3],ev[4],ev[5]);
                     if (ev[2]) return 0;
                     accepted=1;
+                }
+                if (n>=4 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a)) {
+                    int j;
+                    log_line("BT10E2: connection event sub=%02x status=%u length=%d",ev[2],ev[3],n);
+                    for (j=0;j<n;j+=16) {
+                        char hex[49];
+                        int k, count=n-j<16?n-j:16;
+                        for(k=0;k<count;k++) snprintf(hex+3*k,4,"%02x ",ev[j+k]);
+                        log_line("BT10E2: event offset=%d %s",j,hex);
+                    }
                 }
                 if (n>=14 && ev[0]==0x3e && (ev[2]==1 || ev[2]==0x0a) && ev[3]==0 && ev[6]==0 && ev[7]==0 && !memcmp(ev+8,target,6)) {
                     unsigned handle=le16(ev+4)&0xfff;
                     unsigned char disc[3];
-                    log_line("BT10E: connected target handle=%04x",handle);
+                    log_line("BT10E2: connected target handle=%04x",handle);
                     put16(disc,handle); disc[2]=0x13;
                     /* Release only the verified target connection. */
                     if (!op_cmd(c,0x0406,disc,3)) return 0;
@@ -718,17 +732,17 @@ static int scan_discover(usb_ctx *c, int connect)
                         reap(c);
                         while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
                             if (n>=6 && ev[0]==5 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
-                                log_line("BT10E: target disconnected cleanly"); return 1;
+                                log_line("BT10E2: target disconnected cleanly"); return 1;
                             }
                         }
                         keep_reads_pending(c); usleep(1000);
                     }
-                    log_line("BT10E: target disconnect unconfirmed; restart PS5"); return 0;
+                    log_line("BT10E2: target disconnect unconfirmed; restart PS5"); return 0;
                 }
             }
             keep_reads_pending(c); usleep(1000);
         }
-        log_line("BT10E: connection unconfirmed accepted=%d; restart PS5",accepted);
+        log_line("BT10E2: connection unconfirmed accepted=%d; restart PS5",accepted);
         /* Do not cancel an unverified shared-controller procedure. */
         return 0;
     }
