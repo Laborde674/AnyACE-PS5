@@ -680,6 +680,51 @@ static void switch2_stick(
     );
 }
 
+
+static int switch2_parse_common(
+    const uint8_t *r,
+    int n,
+    pad_state *st)
+{
+    uint32_t b = 0;
+
+    if (n < 17 || r[0] != 0x05)
+        return PARSE_NONE;
+
+    /* Face buttons and right controls */
+    if (r[5] & 0x04) b |= PAD_CROSS;
+    if (r[5] & 0x08) b |= PAD_CIRCLE;
+    if (r[5] & 0x01) b |= PAD_SQUARE;
+    if (r[5] & 0x02) b |= PAD_TRIANGLE;
+    if (r[5] & 0x40) b |= PAD_R1;
+    if (r[5] & 0x80) b |= PAD_R2;
+
+    /* System buttons and stick clicks */
+    if (r[6] & 0x01) b |= PAD_CREATE;
+    if (r[6] & 0x02) b |= PAD_OPTIONS;
+    if (r[6] & 0x04) b |= PAD_R3;
+    if (r[6] & 0x08) b |= PAD_L3;
+    if (r[6] & 0x10) b |= PAD_PS;
+    if (r[6] & 0x20) b |= PAD_TOUCHPAD;
+
+    /* D-pad and left controls */
+    if (r[7] & 0x01) b |= PAD_DOWN;
+    if (r[7] & 0x02) b |= PAD_UP;
+    if (r[7] & 0x04) b |= PAD_RIGHT;
+    if (r[7] & 0x08) b |= PAD_LEFT;
+    if (r[7] & 0x40) b |= PAD_L1;
+    if (r[7] & 0x80) b |= PAD_L2;
+
+    switch2_stick(r + 11, &st->lx, &st->ly);
+    switch2_stick(r + 14, &st->rx, &st->ry);
+
+    st->l2 = (b & PAD_L2) ? 255 : 0;
+    st->r2 = (b & PAD_R2) ? 255 : 0;
+    st->buttons = b;
+
+    return PARSE_OK;
+}
+
 static int switch2_parse(
     void *ctx,
     const uint8_t *r,
@@ -689,6 +734,9 @@ static int switch2_parse(
     uint32_t b = 0;
 
     (void)ctx;
+
+    if (n > 0 && r[0] == 0x05)
+        return switch2_parse_common(r, n, st);
 
     if (n < 12 || r[0] != 0x09)
         return PARSE_NONE;
