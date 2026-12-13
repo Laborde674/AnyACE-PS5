@@ -23,7 +23,9 @@
 #define XFER_BUF 256
 #define EP_IN    0
 #define EP_OUT   1
-#define EP_MAX   2
+#define EP_SW2_OUT 2
+#define EP_SW2_IN  3
+#define EP_MAX     4
 
 #define T_RESCAN        2500    /* look for new pads this often (ms) */
 #define T_INIT_STEP      250    /* an init message not completed by then is dropped */
@@ -64,6 +66,9 @@ typedef struct {
     uint32_t buflen[EP_MAX][1];
     unsigned char data[EP_MAX][XFER_BUF];
     int pending[EP_MAX];
+    int sw2_step, sw2_phase, sw2_ready;
+    int sw2_raw_logged;
+    long sw2_next;
     long t_out;                 /* when the OUT transfer was queued */
 
     /* Bringing it up: the kind's own messages, then a profile's. */
@@ -109,6 +114,11 @@ static const char *kind_word(int kind)
 {
     static const char *const w[] = { "gip", "xinput", "receiver", "hid" };
     return kind >= 0 && kind <= 3 ? w[kind] : "?";
+}
+
+static int is_switch2(const wired_pad *p)
+{
+    return p->vid == 0x057e && p->pid == 0x2069;
 }
 
 /* ---- descriptors ----------------------------------------------------------- */
@@ -207,6 +217,34 @@ static int fs_setup(wired_pad *p)
         op.ep_no = (uint8_t)p->lay.ep_out;
         ioctl(p->fd, USB_FS_OPEN, &op);     /* input alone is still useful */
     }
+    if (is_switch2(p)) {
+        memset(&op, 0, sizeof op);
+        op.max_bufsize = XFER_BUF;
+        op.max_frames = 1;
+        op.ep_index = EP_SW2_OUT;
+        op.ep_no = 0x02;
+
+        if (ioctl(p->fd, USB_FS_OPEN, &op) != 0) {
+            log_line("SWITCH2: bulk OUT open failed: %s",
+                     strerror(errno));
+            return 0;
+        }
+
+        memset(&op, 0, sizeof op);
+        op.max_bufsize = XFER_BUF;
+        op.max_frames = 1;
+        op.ep_index = EP_SW2_IN;
+        op.ep_no = 0x82;
+
+        if (ioctl(p->fd, USB_FS_OPEN, &op) != 0) {
+            log_line("SWITCH2: bulk IN open failed: %s",
+                     strerror(errno));
+            return 0;
+        }
+
+        p->eps[EP_SW2_IN].timeout = 100;
+        log_line("SWITCH2: bulk endpoints opened");
+    }
     return 1;
 }
 
@@ -255,6 +293,30 @@ static int fs_poll(wired_pad *p)
     index = (int)comp.ep_index;
     if (index < 0 || index >= EP_MAX) return 0;
     p->pending[index] = 0;
+    if (is_switch2(p) &&
+        (index == EP_SW2_OUT || index == EP_SW2_IN)) {
+        int st = (int)p->eps[index].status;
+        int len = (int)p->buflen[index][0];
+
+        log_line("SWITCH2: bulk %s step=%d status=%d length=%d",
+                 index == EP_SW2_OUT ? "OUT" : "IN",
+                 p->sw2_step + 1, st, len);
+
+        if (index == EP_SW2_OUT) {
+            if (st == 0) {
+                p->sw2_phase = 2;
+                p->sw2_next = now_ms() + 10;
+            } else {
+                p->sw2_phase = -1;
+                log_line("SWITCH2: initialization write failed");
+            }
+        } else {
+            p->sw2_step++;
+            p->sw2_phase = 0;
+            p->sw2_next = now_ms() + 50;
+        }
+        return 0;
+    }
     if (index != EP_IN) return 0;
     status = (int)p->eps[EP_IN].status;
     if (status == USB_ERR_TIMEOUT || status == USB_ERR_CANCELLED) return 0;
@@ -267,6 +329,73 @@ static int fs_poll(wired_pad *p)
     }
     if (p->eps[EP_IN].aFrames == 0) return 0;
     return (int)p->buflen[EP_IN][0];
+}
+
+
+static const struct {
+    int len;
+    unsigned char data[64];
+} sw2_commands[] = {
+    {16, {0x03, 0x91, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+    {8, {0x07, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
+    {8, {0x16, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
+    {22, {0x15, 0x91, 0x00, 0x01, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+    {25, {0x15, 0x91, 0x00, 0x02, 0x00, 0x11, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+    {9, {0x15, 0x91, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00}},
+    {16, {0x09, 0x91, 0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {12, {0x0c, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00}},
+    {8, {0x11, 0x91, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00}},
+    {28, {0x0a, 0x91, 0x00, 0x08, 0x00, 0x14, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x35, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {12, {0x0c, 0x91, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00}},
+    {12, {0x03, 0x91, 0x00, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00}},
+    {8, {0x10, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
+    {8, {0x01, 0x91, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00}},
+    {8, {0x03, 0x91, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00}},
+    {11, {0x0a, 0x91, 0x00, 0x02, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x00}},
+    {16, {0x09, 0x91, 0x00, 0x07, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+};
+
+static void switch2_tick(wired_pad *p, long now)
+{
+    int count = (int)(sizeof sw2_commands /
+                      sizeof sw2_commands[0]);
+
+    if (p->sw2_ready || p->sw2_phase < 0)
+        return;
+
+    if (now < p->sw2_next)
+        return;
+
+    if (p->sw2_step >= count) {
+        p->sw2_ready = 1;
+        log_line("SWITCH2: all 17 initialization commands completed");
+        return;
+    }
+
+    if (p->sw2_phase == 0) {
+        int n = sw2_commands[p->sw2_step].len;
+
+        memcpy(p->data[EP_SW2_OUT],
+               sw2_commands[p->sw2_step].data, (size_t)n);
+
+        if (fs_start(p, EP_SW2_OUT, n)) {
+            p->sw2_phase = 1;
+            log_line("SWITCH2: sending command %d/%d",
+                     p->sw2_step + 1, count);
+        } else {
+            log_line("SWITCH2: bulk OUT start failed: %s",
+                     strerror(errno));
+            p->sw2_phase = -1;
+        }
+    } else if (p->sw2_phase == 2) {
+        if (fs_start(p, EP_SW2_IN, 64)) {
+            p->sw2_phase = 3;
+        } else {
+            log_line("SWITCH2: bulk IN start failed: %s",
+                     strerror(errno));
+            p->sw2_phase = -1;
+        }
+    }
 }
 
 /* Sends on the interrupt OUT endpoint; a HID pad without one gets the
@@ -409,6 +538,23 @@ static int bring_up(wired_pad *p, long now)
 
     ioctl(p->fd, USB_SET_CONFIG, &cfg);
     ioctl(p->fd, USB_CLAIM_INTERFACE, &p->lay.iface);
+    if (is_switch2(p)) {
+        int iface = 1;
+        int rc = ioctl(p->fd, USB_CLAIM_INTERFACE, &iface);
+
+        if (rc != 0)
+            log_line("SWITCH2: interface 1 claim failed: %s",
+                     strerror(errno));
+        else
+            log_line("SWITCH2: interface 1 claimed");
+
+        p->sw2_step = 0;
+        p->sw2_phase = 0;
+        p->sw2_ready = 0;
+        p->sw2_raw_logged = 0;
+        p->sw2_next = now + 100;
+    }
+
     if (!fs_setup(p)) return 0;
 
     if (p->kind == WIRED_HID && (n = usb_quirks_wake_control(p->model, &ctl, d, (int)sizeof d)) > 0) {
@@ -550,43 +696,6 @@ static void try_node(const char *node, long now)
     if (ioctl(fd, USB_GET_DEVICE_DESC, &dd) == 0) {
         vid = UGETW(dd.idVendor);
         pid = UGETW(dd.idProduct);
-    }
-
-
-    if (vid == 0x057E && pid == 0x2069) {
-        int pos = 0;
-        int iface = -1;
-
-        log_line("SWITCH2: diagnostic build detected");
-
-        while (pos + 2 <= cfglen) {
-            int len = cfg[pos];
-            int type = cfg[pos + 1];
-
-            if (len < 2 || pos + len > cfglen)
-                break;
-
-            if (type == 0x04 && len >= 9) {
-                iface = cfg[pos + 2];
-
-                log_line(
-                    "SWITCH2: interface=%d alt=%d class=%02x subclass=%02x protocol=%02x",
-                    iface, cfg[pos + 3],
-                    cfg[pos + 5], cfg[pos + 6],
-                    cfg[pos + 7]);
-            }
-
-            if (type == 0x05 && len >= 7) {
-                log_line(
-                    "SWITCH2: interface=%d endpoint=%02x type=%d maxpacket=%d",
-                    iface, cfg[pos + 2],
-                    cfg[pos + 3] & 3,
-                    cfg[pos + 4] |
-                    (cfg[pos + 5] << 8));
-            }
-
-            pos += len;
-        }
     }
 
     /* Which kind: by the interface the device presents. */
@@ -787,6 +896,16 @@ static void pad_poll(wired_pad *p, long now)
     unsigned char out[128];
     int n;
 
+    if (is_switch2(p) && !p->sw2_ready) {
+        switch2_tick(p, now);
+        fs_poll(p);
+
+        if (p->gone || access(p->node, F_OK) != 0)
+            pad_close(p, "unplugged");
+
+        return;
+    }
+
     /* The start-up messages, one per completed write, then the profile's. */
     if (p->init_step >= 0 && !p->pending[EP_OUT]) {
         n = build_start(p, p->init_step, out, (int)sizeof out);
@@ -799,6 +918,20 @@ static void pad_poll(wired_pad *p, long now)
     n = fs_poll(p);
     if (n > 0) {
         msg = p->data[EP_IN];
+
+        if (is_switch2(p) && p->sw2_raw_logged < 20) {
+            char hex[193];
+            int j, count = n < 64 ? n : 64;
+
+            hex[0] = 0;
+            for (j = 0; j < count; j++)
+                snprintf(hex + j * 3,
+                         sizeof hex - (size_t)j * 3,
+                         "%02x ", msg[j]);
+
+            log_line("SWITCH2: RAW length=%d %s", n, hex);
+            p->sw2_raw_logged++;
+        }
         on_message(p, msg, n, now);
     } else if (n < 0) {
         if (!p->t_err_first) p->t_err_first = now;
