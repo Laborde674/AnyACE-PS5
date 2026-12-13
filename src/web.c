@@ -20,7 +20,8 @@
 #define WEB_CLIENTS     8
 #define REQ_MAX         8192
 #define T_REQUEST       3000    /* ms for a client to send its request */
-#define LOG_TAIL       24576
+#define LOG_TAIL       131072
+extern void hci_diag_config(int,int,int,int,int,int);
 
 extern const unsigned char web_page_html[];
 extern const unsigned int web_page_html_len;
@@ -336,7 +337,7 @@ static void api_state(web_t *w, int fd)
 /* The end of the log, as plain text with anything unprintable dropped. */
 static void api_log(web_t *w, int fd)
 {
-    char buf[LOG_TAIL];
+    static char buf[LOG_TAIL];
     FILE *f = fopen(w->cfg.log_path, "rb");
     size_t n = 0, i;
     long size;
@@ -374,7 +375,7 @@ static void handle(web_t *w, int fd, char *req)
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(path, "/bt") == 0) {
-        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><h2>Build 10F.5.2 - Nintendo command initialization</h2><p>Connect native controllers first. Do not reconnect during test. The scan-pause test temporarily disables Classic scan. Do not terminate payload during test. May disrupt native Bluetooth; restart if restore fails.</p><button onclick=\"probe(0,1)\">Run HCI test</button> <button onclick=\"probe(0,2)\">Scan LE (30s)</button> <button onclick=\"probe(0,3)\">Test Nintendo with scan pause</button> <button onclick=\"probe(0,4)\">Read LE capabilities</button> <button onclick=\"if(confirm('Cancel a pending BLE connection, possibly owned by PS5?'))probe(0,5)\">Test Nintendo with BLE cancellation</button> <button onclick=\"if(confirm('Allow BLE cancellation and shared ACL reads?'))probe(0,6)\">Test Nintendo wireless input (commands)</button> <pre id=\"out\"></pre><script>async function probe(n,m){let b=document.querySelectorAll(\"button\");b.forEach(x=>x.disabled=true);try{let r=await fetch(\"/api/bt_probe?function=\"+n+\"&route=\"+m,{method:\"POST\",headers:{\"X-AnyPad\":\"1\"}});document.getElementById(\"out\").textContent=await r.text()}catch(e){document.getElementById(\"out\").textContent=String(e)}finally{b.forEach(x=>x.disabled=false)}}</script>";
+        static const char page[] = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>body{font:16px system-ui;padding:16px;max-width:650px;margin:auto}label{display:block;margin:12px 0}button,select{padding:10px;margin:4px}pre{white-space:pre-wrap}</style><h2>Build 10F.6 Diagnostics</h2><p>Shared Bluetooth may disrupt native controller reconnection. Keep native controllers connected. Restart if cleanup fails. Tests are synchronous; wait for completion.</p><label>MTU <select id=\"mtu\"><option>23</option><option>64</option><option>128</option><option selected>185</option><option>247</option><option>512</option></select></label><label>ACL reads <select id=\"reads\"><option>4</option><option selected>8</option><option>16</option></select></label><label>ATT timeout <select id=\"timeout\"><option>3</option><option>5</option><option selected>8</option><option>15</option><option>30</option></select></label><label>Capture seconds <select id=\"capture\"><option>5</option><option selected>15</option><option>30</option></select></label><label><input type=\"checkbox\" id=\"common\">Common input</label><label><input type=\"checkbox\" id=\"response\" checked>Command response</label><label><input type=\"checkbox\" id=\"pro\" checked>Pro input</label><label><input type=\"checkbox\" id=\"commands\" checked>Initialization commands</label><label><input type=\"checkbox\" id=\"verbose\">Verbose target ACL (large logs)</label><button onclick=\"run(6)\">Run selected tests</button><button onclick=\"run(1)\">HCI test</button><button onclick=\"run(2)\">Scan LE</button><button onclick=\"run(4)\">Capabilities</button><button onclick=\"run(5)\">Connection only</button><p><a href=\"/api/log\">View logs</a></p><pre id=\"out\"></pre><script>const e=id=>document.getElementById(id);async function run(r){if(r>=5&&!confirm('Allow shared BLE cancellation and possible native controller disruption?'))return;let b=document.querySelectorAll('button');b.forEach(x=>x.disabled=true);e('out').textContent='Running; wait for completion';let mask=+e('common').checked+2*e('response').checked+4*e('pro').checked+8*e('commands').checked;try{let q=r===6?'/api/bt_diag?mtu='+e('mtu').value+'&reads='+e('reads').value+'&timeout='+e('timeout').value+'&capture='+e('capture').value+'&mask='+mask+'&verbose='+Number(e('verbose').checked):'/api/bt_probe?function=0&route='+r;let x=await fetch(q,{method:'POST',headers:{'X-AnyPad':'1'}});e('out').textContent=await x.text()}catch(x){e('out').textContent=String(x)}finally{b.forEach(x=>x.disabled=false)}}</script>";
         respond(fd, 200, "text/html; charset=utf-8", page, sizeof page - 1);
         return;
     }
@@ -423,6 +424,18 @@ static void handle(web_t *w, int fd, char *req)
         (!header(req, "X-AnyPad", custom, sizeof custom) || strcmp(custom, "1") != 0)) {
         respond_text(fd, 403, "{\"error\":\"forbidden\"}");
         return;
+    }
+    if (strcmp(method,"POST")==0 && strncmp(path,"/api/bt_diag?",13)==0) {
+        int m,r,t,c,k,v; char extra;
+        if(sscanf(path,"/api/bt_diag?mtu=%d&reads=%d&timeout=%d&capture=%d&mask=%d&verbose=%d%c",&m,&r,&t,&c,&k,&v,&extra)!=6 || m<23 || m>512 || (r!=4 && r!=8 && r!=16) || t<3 || t>30 || c<5 || c>30 || k<0 || k>15 || v<0 || v>1 || ((k&8) && !(k&2))) {
+            respond_text(fd,400,"{\"error\":\"invalid settings; commands require response subscription\"}");return;
+        }
+        hci_diag_config(m,r,t,c,k,v);
+        log_line("BT10F6: SESSION START mtu=%d reads=%d timeout=%d capture=%d mask=%d verbose=%d",m,r,t,c,k,v);
+        int ok=hci_usb_probe(0,6);
+        log_line("BT10F6: SESSION END result=%d",ok);
+        hci_diag_config(185,8,8,15,14,0);
+        respond_text(fd,200,ok?"{\"response\":true}":"{\"response\":false}");return;
     }
     if (strcmp(method, "POST") == 0 && strncmp(path, "/api/bt_probe?function=", sizeof "/api/bt_probe?function=" - 1) == 0) {
         int function, route;

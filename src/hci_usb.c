@@ -32,7 +32,7 @@ static char g_node[32];
  * caps the transfers one process may have open (around 65), so events get
  * buffers sized for the largest event and ACL reads take the rest. */
 #define N_EVENT_RD  48
-#define N_ACL_RD    8
+#define N_ACL_RD    16
 #define ACL_BUF     HCI_PKT_MAX
 
 #define X_ACL_OUT   (N_EVENT_RD + N_ACL_RD)
@@ -176,7 +176,7 @@ static void split_read(usb_ctx *c, int index)
         evstream_feed(&c->es, p, n, now_ms(), event_done, c);
         return;
     }
-    if (c->acl_trace < 40 && n > 0) {
+    if (c->acl_trace < 8 && n > 0) {
         c->acl_trace++;
         if (n >= 4) log_line("BT10F42: raw ACL n=%d flags=%04x declared=%u", n, le16(p), le16(p+2));
         else log_line("BT10F42: short ACL n=%d", n);
@@ -653,41 +653,61 @@ static int scan_cmd(usb_ctx *c, unsigned op, const unsigned char *params, int le
     return 0;
 }
 
+/* Diagnostic settings are set by the synchronous web handler. */
+static int f6_mtu=185, f6_reads=8, f6_timeout=8, f6_capture=15, f6_mask=30, f6_verbose=0;
+void hci_diag_config(int mtu,int reads,int timeout,int capture,int mask,int verbose)
+{
+    f6_mtu=mtu; f6_reads=reads; f6_timeout=timeout; f6_capture=capture; f6_mask=mask; f6_verbose=verbose;
+}
+static void f52_log(const unsigned char *rx,int n);
 /* Targeted ATT exchanges; no retry on an outstanding request. */
 static int f5_send(usb_ctx *c,unsigned h,const unsigned char *att,int len)
 {
     unsigned char p[HCI_PKT_MAX];
     if (len<1 || len>(int)sizeof p-8) return 0;
     put16(p,h&0xfff); put16(p+2,len+4); put16(p+4,len); put16(p+6,4);
-    memcpy(p+8,att,(size_t)len); return op_acl_send(c,p,len+8);
+    memcpy(p+8,att,(size_t)len); log_line("BT10F6: TX ATT"); f52_log(att,len); return op_acl_send(c,p,len+8);
 }
 static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
 {
-    unsigned char p[HCI_PKT_MAX]; int n;
+    unsigned char p[HCI_PKT_MAX]; int n, have=0, need=0;
     while(now_ms()<end && !c->dead) {
         reap(c);
         while((n=ring_get(&c->events,p,sizeof p))>0) {
-            if(n>=6 && p[0]==5 && p[2]==0 && (le16(p+3)&0xfff)==h) return -1;
+            if(n>=6 && p[0]==5 && p[2]==0 && (le16(p+3)&0xfff)==h) {log_line("BT10F6: target disconnected reason=%02x",p[5]);return -1;}
         }
         while((n=ring_get(&c->acl,p,sizeof p))>0) {
-            int len;
+            int pb,chunk;
             if(n<4 || (le16(p)&0xfff)!=h) continue;
-            if(n<9 || ((le16(p)>>12)&3)==1 || le16(p+6)!=4) {log_line("BT10F52: target ACL rejected n=%d flags=%04x",n,le16(p));continue;}
-            len=le16(p+4);
-            if(len<1 || len>cap || n!=len+8 || le16(p+2)!=(unsigned)(len+4)) {log_line("BT10F52: target ACL length rejected n=%d len=%d",n,len);continue;}
-            memcpy(out,p+8,(size_t)len); return len;
+            if(f6_verbose) {log_line("BT10F6: target ACL");f52_log(p,n);}
+            if(le16(p+2)!=(unsigned)(n-4)) {log_line("BT10F6: invalid ACL length");have=need=0;continue;}
+            pb=(le16(p)>>12)&3;
+            if(pb==1) {
+                chunk=n-4;
+                if(!need || chunk>need-have) {log_line("BT10F6: orphan/oversized continuation");have=need=0;continue;}
+                memcpy(out+have,p+4,(size_t)chunk);have+=chunk;
+            } else {
+                have=need=0;
+                if(n<8 || le16(p+6)!=4) {log_line("BT10F6: non-ATT target ACL CID=%04x",n>=8?le16(p+6):0);continue;}
+                need=le16(p+4);chunk=n-8;
+                if(need<1 || need>cap || chunk>need) {log_line("BT10F6: invalid L2CAP length=%d",need);need=0;continue;}
+                memcpy(out,p+8,(size_t)chunk);have=chunk;
+            }
+            if(need && have==need) return have;
         }
         keep_reads_pending(c); usleep(1000);
     }
+    if(need) log_line("BT10F6: incomplete ATT %d/%d",have,need);
     return 0;
 }
 static int f5_exchange(usb_ctx *c,unsigned h,const unsigned char *req,int len,unsigned char *rx,int expected)
 {
-    long end; int n;
+    long end, started=now_ms(); int n;
     if(!f5_send(c,h,req,len)) return 0;
-    end=now_ms()+8000;
+    end=now_ms()+1000L*f6_timeout;
     while((n=f5_receive(c,h,rx,HCI_PKT_MAX,end))>0) {
-        if(rx[0]==expected) return n;
+        if(rx[0]==expected) {log_line("BT10F6: response in %ld ms",now_ms()-started);f52_log(rx,n);return n;}
+        f52_log(rx,n);
         if(n==5 && rx[0]==1 && rx[1]==req[0]) {log_line("BT10F5: ATT error request=%02x handle=%04x code=%02x",rx[1],le16(rx+2),rx[4]);return 0;}
     }
     log_line("BT10F5: request=%02x timeout or disconnect",req[0]);return 0;
@@ -717,7 +737,7 @@ static int f52_command(usb_ctx *c,unsigned h,const unsigned char *cmd,int len)
     memcpy(tx+36,cmd,(size_t)len);
     log_line("BT10F52: command=%02x sub=%02x",cmd[0],cmd[3]);
     if(!f5_send(c,h,tx,36+len)) return 0;
-    end=now_ms()+2500;
+    end=now_ms()+1000L*f6_timeout;
     while((n=f5_receive(c,h,rx,sizeof rx,end))>0) {
         f52_log(rx,n);
         if(n>=26 && rx[0]==0x1b && le16(rx+1)==0x1e && rx[18]==cmd[0] && rx[21]==cmd[3]) {
@@ -729,24 +749,29 @@ static int f52_command(usb_ctx *c,unsigned h,const unsigned char *cmd,int len)
 static int gatt_probe(usb_ctx *c,unsigned handle)
 {
     unsigned char rx[HCI_PKT_MAX];
-    const unsigned char mtu[]={2,185,0};
+    unsigned char mtu[]={2,0,0};
     const unsigned char cmd1[]={7,0x91,1,1,0,0,0,0};
     const unsigned char cmd2[]={0x16,0x91,1,1,0,0,0,0};
     const unsigned char mask[]={0x0c,0x91,1,2,0,4,0,0,0x2f,0,0,0};
     const unsigned char features[]={0x0c,0x91,1,4,0,4,0,0,0x2f,0,0,0};
     int n,common=0,pro=0,other=0; long end;
-    log_line("BT10F52: cached handles; requesting MTU 185");
+    put16(mtu+1,f6_mtu);
+    log_line("BT10F6: cached handles; requesting MTU %d",f6_mtu);
     n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
-    if(n!=3 || le16(rx+1)<66) return 0;
+    if(n!=3 || le16(rx+1)<23) return 0;
+    if((f6_mask&8) && (f6_mtu<66 || le16(rx+1)<66)) {log_line("BT10F6: MTU too small for commands");return 0;}
     log_line("BT10F52: peer MTU=%u",le16(rx+1));
-    if(!f52_subscribe(c,handle,0x1f)) return 0;
+    if((f6_mask&1) && !f52_subscribe(c,handle,0x0b)) return 0;
+    if((f6_mask&2) && !f52_subscribe(c,handle,0x1f)) return 0;
+    if(f6_mask&8) {
     if(!f52_command(c,handle,cmd1,sizeof cmd1)) return 0;
     if(!f52_command(c,handle,cmd2,sizeof cmd2)) return 0;
     if(!f52_command(c,handle,mask,sizeof mask)) return 0;
     if(!f52_command(c,handle,features,sizeof features)) return 0;
-    if(!f52_subscribe(c,handle,0x0f)) return 0;
-    log_line("BT10F52: Pro input enabled; capturing for 15 seconds");
-    end=now_ms()+15000;
+    }
+    if((f6_mask&4) && !f52_subscribe(c,handle,0x0f)) return 0;
+    log_line("BT10F52: Pro input enabled; capturing selected inputs");
+    end=now_ms()+1000L*f6_capture;
     while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
         if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0e) {pro++; if(pro<=20 || pro%250==0) f52_log(rx,n);}
         else if(n>=3 && rx[0]==0x1b && le16(rx+1)==0x0a) {common++; if(common<=20 || common%250==0) f52_log(rx,n);}
@@ -1042,7 +1067,7 @@ int hci_usb_probe(int function, int route)
     }
     if (route == 6) {
         c->defer_acl=1;
-        for (i=0;i<N_ACL_RD;i++) {
+        for (i=0;i<f6_reads;i++) {
             if (!xfer_open(c,N_EVENT_RD+i,c->ep_acl_in,ACL_BUF)) break;
             c->n_acl++;
         }
