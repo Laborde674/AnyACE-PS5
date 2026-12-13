@@ -725,73 +725,73 @@ static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi
 }
 
 
-/* Read-only characteristic declarations and attribute UUID enumeration. */
-static int gatt_attributes(usb_ctx *c, unsigned handle, unsigned lo, unsigned hi, int info)
+/* Targeted ATT exchanges; no retry on an outstanding request. */
+static int f5_send(usb_ctx *c,unsigned h,const unsigned char *att,int len)
 {
-    unsigned start=lo;
-    int count=0, round;
-    for (round=0; round<64 && start<=hi && !c->dead; round++) {
-        unsigned char req[15], pkt[HCI_PKT_MAX];
-        int plen=info?5:7, n, got=0;
-        long end;
-        put16(req,handle&0xfff); put16(req+2,plen+4);
-        put16(req+4,plen); put16(req+6,4);
-        req[8]=info?0x04:0x08; put16(req+9,start); put16(req+11,hi);
-        if (!info) put16(req+13,0x2803);
-        log_line("BT10F4: %s request %04x-%04x",info?"attribute":"characteristic",start,hi);
-        if (!op_acl_send(c,req,plen+8)) return 0;
-        end=now_ms()+8000;
-        while (now_ms()<end && !c->dead && !got) {
-            unsigned char ev[HCI_PKT_MAX];
-            reap(c);
-            while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
-                if (n>=6 && ev[0]==0x05 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
-                    log_line("BT10F44: target disconnected during discovery reason=%02x",ev[5]);
-                    return 0;
-                }
-            }
-            while ((n=ring_get(&c->acl,pkt,sizeof pkt))>0) {
-                int len,size,off;
-                unsigned last=0;
-                if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
-                len=le16(pkt+4);
-                if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=(unsigned)(len+4)) continue;
-                if (pkt[8]==1 && len==5 && pkt[9]==req[8]) {
-                    log_line("BT10F4: %s end error=%02x count=%d",info?"attribute":"characteristic",pkt[12],count);
-                    return pkt[12]==0x0a && count>0;
-                }
-                if (pkt[8]!=(info?0x05:0x09) || len<2) continue;
-                if (info) { if (pkt[9]!=1 && pkt[9]!=2) return 0; size=pkt[9]==1?4:18; }
-                else { size=pkt[9]; if (size!=7 && size!=21) return 0; }
-                if (len<=2 || (len-2)%size) return 0;
-                for (off=10; off+size<=n; off+=size) {
-                    unsigned h=le16(pkt+off);
-                    int u=info?2:5, j;
-                    char hex[33];
-                    if (h<start || h>hi || (last && h<=last)) return 0;
-                    for (j=0;j<size-u;j++) { unsigned b=pkt[off+size-1-j]; const char *digits="0123456789abcdef"; hex[2*j]=digits[b>>4]; hex[2*j+1]=digits[b&15]; }
-                    hex[2*j]=0;
-                    if (info) log_line("BT10F4: attribute handle=%04x UUID=%s",h,hex);
-                    else log_line("BT10F4: characteristic declaration=%04x value=%04x properties=%02x UUID=%s",h,le16(pkt+off+3),pkt[off+2],hex);
-                    last=h; count++;
-                }
-                start=last+1; got=1; break;
-            }
-            keep_reads_pending(c); usleep(1000);
-        }
-        if (!got) { log_line("BT10F4: discovery timeout"); return 0; }
-    }
-    log_line("BT10F4: %s count=%d",info?"attribute":"characteristic",count);
-    return count>0 && start>hi;
+    unsigned char p[HCI_PKT_MAX];
+    if (len<1 || len>(int)sizeof p-8) return 0;
+    put16(p,h&0xfff); put16(p+2,len+4); put16(p+4,len); put16(p+6,4);
+    memcpy(p+8,att,(size_t)len); return op_acl_send(c,p,len+8);
 }
-static int gatt_probe(usb_ctx *c, unsigned handle)
+static int f5_receive(usb_ctx *c,unsigned h,unsigned char *out,int cap,long end)
 {
-    unsigned lo=0, hi=0;
-    if (!gatt_services(c,handle,&lo,&hi) || !lo || hi<lo) return 0;
-    if (!gatt_attributes(c,handle,lo,hi,0)) return 0;
-    if (!gatt_attributes(c,handle,lo,hi,1)) return 0;
-    log_line("BT10F4: Nintendo characteristic and attribute discovery complete");
-    return 1;
+    unsigned char p[HCI_PKT_MAX]; int n;
+    while(now_ms()<end && !c->dead) {
+        reap(c);
+        while((n=ring_get(&c->events,p,sizeof p))>0) {
+            if(n>=6 && p[0]==5 && p[2]==0 && (le16(p+3)&0xfff)==h) return -1;
+        }
+        while((n=ring_get(&c->acl,p,sizeof p))>0) {
+            int len;
+            if(n<9 || (le16(p)&0xfff)!=h || ((le16(p)>>12)&3)==1 || le16(p+6)!=4) continue;
+            len=le16(p+4);
+            if(len<1 || len>cap || n!=len+8 || le16(p+2)!=(unsigned)(len+4)) continue;
+            memcpy(out,p+8,(size_t)len); return len;
+        }
+        keep_reads_pending(c); usleep(1000);
+    }
+    return 0;
+}
+static int f5_exchange(usb_ctx *c,unsigned h,const unsigned char *req,int len,unsigned char *rx,int expected)
+{
+    long end; int n;
+    if(!f5_send(c,h,req,len)) return 0;
+    end=now_ms()+8000;
+    while((n=f5_receive(c,h,rx,HCI_PKT_MAX,end))>0) {
+        if(rx[0]==expected) return n;
+        if(n==5 && rx[0]==1 && rx[1]==req[0]) {log_line("BT10F5: ATT error request=%02x handle=%04x code=%02x",rx[1],le16(rx+2),rx[4]);return 0;}
+    }
+    log_line("BT10F5: request=%02x timeout or disconnect",req[0]);return 0;
+}
+static int gatt_probe(usb_ctx *c,unsigned handle)
+{
+    unsigned lo=0,hi=0; unsigned char rx[HCI_PKT_MAX];
+    const unsigned char mtu[]={2, 185,0};
+    const unsigned char desc[]={4,0x0b,0,0x0b,0};
+    const unsigned char enable[]={0x12,0x0b,0,1,0};
+    int n,count=0; long end;
+    if(!gatt_services(c,handle,&lo,&hi) || lo!=8 || hi!=0x2a) return 0;
+    n=f5_exchange(c,handle,mtu,sizeof mtu,rx,3);
+    if(n!=3 || le16(rx+1)<66) {log_line("BT10F5: MTU insufficient or unconfirmed");return 0;}
+    log_line("BT10F5: peer MTU=%u",le16(rx+1));
+    n=f5_exchange(c,handle,desc,sizeof desc,rx,5);
+    if(n!=6 || rx[1]!=1 || le16(rx+2)!=0x0b || le16(rx+4)!=0x2902) {log_line("BT10F5: input CCCD not verified");return 0;}
+    log_line("BT10F5: input CCCD 000b verified");
+    n=f5_exchange(c,handle,enable,sizeof enable,rx,0x13);
+    if(n!=1) return 0;
+    log_line("BT10F5: common input enabled; move sticks and press buttons for 15 seconds");
+    end=now_ms()+15000;
+    while((n=f5_receive(c,handle,rx,sizeof rx,end))>0) {
+        if(n>=4 && rx[0]==0x1b && le16(rx+1)==0x0a) {
+            if(count<20 || count%250==0) {
+                char hex[385]; int i,lim=n-3<128?n-3:128;
+                for(i=0;i<lim;i++) snprintf(hex+3*i,4,"%02x ",rx[3+i]);
+                log_line("BT10F5: input #%d len=%d raw=%s",count+1,n-3,hex);
+            }
+            count++;
+        }
+    }
+    log_line("BT10F5: input notifications=%d",count);return count>0;
 }
 
 static int scan_discover(usb_ctx *c, int connect)
