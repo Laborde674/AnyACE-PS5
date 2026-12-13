@@ -1,1 +1,52 @@
+name: Build AnyACE PS5
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download PS5 Payload SDK
+        run: |
+          curl -fL https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip -o /tmp/sdk.zip
+          mkdir -p /tmp/ps5-sdk
+          unzip -q /tmp/sdk.zip -d /tmp/ps5-sdk
+
+          SDK_PATH=$(find /tmp/ps5-sdk -type f -name prospero-clang | head -n 1)
+          test -n "$SDK_PATH"
+          SDK_DIR=$(dirname "$(dirname "$SDK_PATH")")
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "SDK located at $SDK_DIR"
+
+      - name: Create Docker build image
+        run: |
+          docker build -t anypad-build - <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y clang-18 lld-18
+          EOF
+
+      - name: Compile AnyACE ELF
+        run: |
+          bash tools/build-elf-docker.sh "$SDK_DIR" anypad-build
+
+      - name: Upload compiled ELF
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyACE-PS5
+          path: |
+            dist/*.elf
+            dist/*.sha256
+          if-no-files-found: error
 
