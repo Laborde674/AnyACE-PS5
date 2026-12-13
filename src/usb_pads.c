@@ -69,8 +69,6 @@ typedef struct {
     int sw2_step, sw2_phase, sw2_ready;
     int sw2_raw_logged;
     int rumble_mode, rumble_stops, rumble_pending;
-    int rumble_manual;
-    unsigned rumble_left, rumble_right;
     unsigned rumble_seq, rumble_ok, rumble_err;
     long rumble_until, rumble_next;
     long sw2_next;
@@ -586,8 +584,6 @@ static int bring_up(wired_pad *p, long now)
         p->sw2_ready = 0;
         p->sw2_raw_logged = 0;
         p->rumble_mode = p->rumble_stops = p->rumble_pending = 0;
-        p->rumble_manual = 0;
-        p->rumble_left = p->rumble_right = 0;
         p->sw2_next = now + 100;
     }
 
@@ -952,15 +948,13 @@ static void switch2_rumble_tick(wired_pad *p, long now)
     unsigned char pkt[64] = {0};
     if (p->rumble_mode && now >= p->rumble_until) {
         p->rumble_mode = 0;
-        p->rumble_manual = 0;
-        p->rumble_left = p->rumble_right = 0;
         p->rumble_stops = 5;
     }
     if ((!p->rumble_mode && !p->rumble_stops) ||
         p->pending[EP_OUT] || now < p->rumble_next) return;
     pkt[0] = 2;
-    rumble_encode(pkt + 1, p->rumble_seq, p->rumble_left);
-    rumble_encode(pkt + 17, p->rumble_seq, p->rumble_right);
+    rumble_encode(pkt + 1, p->rumble_seq, (p->rumble_mode & 1) ? 8700 : 0);
+    rumble_encode(pkt + 17, p->rumble_seq, (p->rumble_mode & 2) ? 8700 : 0);
     p->rumble_next = now + 12;
     if (pad_send(p, pkt, sizeof pkt)) {
         p->rumble_pending = 1;
@@ -977,9 +971,6 @@ int usb_rumble_test(int mode)
         if (!p->used || !is_switch2(p) || !p->sw2_ready ||
             p->state != WIRED_ST_LIVE || p->lay.ep_out != 1) continue;
         p->rumble_mode = mode;
-        p->rumble_manual = mode != 0;
-        p->rumble_left = (mode & 1) ? 8700 : 0;
-        p->rumble_right = (mode & 2) ? 8700 : 0;
         p->rumble_until = now_ms() + 1000;
         p->rumble_stops = mode ? 0 : 5;
         p->rumble_next = 0;
@@ -1140,16 +1131,6 @@ int usb_pads_set_output(int slot, const pad_output *out)
         if (!p->used || p->slot != slot || p->state != WIRED_ST_LIVE) continue;
         p->out.strong = out->strong;
         p->out.weak = out->weak;
-        if (is_switch2(p)) {
-            if (!p->sw2_ready || p->lay.ep_out != 1) return 0;
-            if (p->rumble_manual) return 1;
-            p->rumble_left = (unsigned)out->strong * 29000u / 255u;
-            p->rumble_right = (unsigned)out->weak * 29000u / 255u;
-            p->rumble_mode = (p->rumble_left ? 1 : 0) | (p->rumble_right ? 2 : 0);
-            p->rumble_until = now_ms() + 1000;
-            p->rumble_stops = p->rumble_mode ? 0 : 5;
-            return 1;
-        }
         n = build_output(p, m, (int)sizeof m);
         return n > 0 && pad_send(p, m, n);
     }

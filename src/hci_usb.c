@@ -572,3 +572,49 @@ int hci_usb_open(hci_t *out)
     out->ctx = c;
     return 1;
 }
+
+/* Build 10A: descriptor inventory only; no HCI traffic or USB transfers. */
+void hci_usb_inventory(void)
+{
+    int bus, unit, found = 0;
+    log_line("BT10A: descriptor-only inventory starting");
+    for (bus = 0; bus < 8; bus++) {
+        for (unit = 1; unit < 16; unit++) {
+            char node[32];
+            unsigned char cfg[1024];
+            struct usb_gen_descriptor gd;
+            struct usb_device_descriptor dd;
+            hci_function f[HCI_FUNCTIONS_MAX];
+            int fd, n, i;
+            snprintf(node, sizeof node, "/dev/ugen%d.%d", bus, unit);
+            if (access(node, F_OK) != 0) continue;
+            fd = open(node, O_RDONLY);
+            if (fd < 0) {
+                log_line("BT10A: %s read-only open failed: %d", node, errno);
+                continue;
+            }
+            memset(&gd, 0, sizeof gd);
+            gd.ugd_data = cfg;
+            gd.ugd_maxlen = sizeof cfg;
+            gd.ugd_config_index = 0xFF;
+            if (ioctl(fd, USB_GET_FULL_DESC, &gd) != 0) {
+                log_line("BT10A: %s descriptor failed: %d", node, errno);
+                close(fd);
+                continue;
+            }
+            n = usb_find_hci_functions(cfg, gd.ugd_actlen < (int)sizeof cfg ? gd.ugd_actlen : (int)sizeof cfg, f);
+            if (n > 0) {
+                found++;
+                memset(&dd, 0, sizeof dd);
+                if (ioctl(fd, USB_GET_DEVICE_DESC, &dd) == 0)
+                    log_line("BT10A: %s VID=%04x PID=%04x functions=%d", node, UGETW(dd.idVendor), UGETW(dd.idProduct), n);
+                else
+                    log_line("BT10A: %s functions=%d (device descriptor unavailable)", node, n);
+                for (i = 0; i < n; i++)
+                    log_line("BT10A: function=%d iface=%d events=%02x mps=%u ACL_IN=%02x ACL_OUT=%02x", i, f[i].iface, f[i].ep_events, f[i].mps_events, f[i].ep_acl_in, f[i].ep_acl_out);
+            }
+            close(fd);
+        }
+    }
+    log_line("BT10A: inventory finished; HCI devices=%d; no HCI commands sent", found);
+}

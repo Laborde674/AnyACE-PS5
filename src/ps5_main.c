@@ -552,6 +552,7 @@ int main(void)
             snprintf(g_bt_reason, sizeof g_bt_reason,
                      "Bluetooth disabled: wired-only mode");
             log_line("WIRED ONLY: leaving Bluetooth to PS5");
+            hci_usb_inventory();
         } else {
             bt_begin();
         }
