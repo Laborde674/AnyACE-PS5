@@ -651,11 +651,11 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
         unsigned char req[15], pkt[HCI_PKT_MAX];
         long end;
         int got=0, n;
-        put16(req,handle|0x2000); put16(req+2,11);
+        put16(req,handle & 0x0fff); put16(req+2,11);
         put16(req+4,7); put16(req+6,4);
         req[8]=0x10; put16(req+9,start); put16(req+11,0xffff); put16(req+13,0x2800);
-        log_line("BT10F2: ATT service request start=%04x",start);
-        log_line("BT10F2: TX %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",req[0],req[1],req[2],req[3],req[4],req[5],req[6],req[7],req[8],req[9],req[10],req[11],req[12],req[13],req[14]);
+        log_line("BT10F3: ATT service request start=%04x",start);
+        log_line("BT10F3: TX %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",req[0],req[1],req[2],req[3],req[4],req[5],req[6],req[7],req[8],req[9],req[10],req[11],req[12],req[13],req[14]);
         if (!op_acl_send(c,req,sizeof req)) break;
         end=now_ms()+5000;
         while (now_ms()<end && !c->dead && !got) {
@@ -668,7 +668,7 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
                         int j;
                         for (j=0;j<ev[2] && 3+4*j+4<=en;j++)
                             if ((le16(ev+3+4*j)&0xfff)==handle)
-                                log_line("BT10F2: target HCI completed=%u",le16(ev+5+4*j));
+                                log_line("BT10F3: target HCI completed=%u",le16(ev+5+4*j));
                     }
                 }
             }
@@ -676,13 +676,13 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
                 int len, size, off;
                 unsigned last=0;
                 if (n>=4 && (le16(pkt)&0xfff)==handle)
-                    log_line("BT10F2: target ACL RX n=%d flags=%04x declared=%u",n,le16(pkt),le16(pkt+2));
+                    log_line("BT10F3: target ACL RX n=%d flags=%04x declared=%u",n,le16(pkt),le16(pkt+2));
                 if (n<9 || (le16(pkt)&0xfff)!=handle || ((le16(pkt)>>12)&3)==1 || le16(pkt+6)!=4) continue;
                 len=le16(pkt+4);
                 if (len<1 || len>23 || n!=len+8 || le16(pkt+2)!=(unsigned int)(len+4)) continue;
-                log_line("BT10F2: ATT RX opcode=%02x length=%d",pkt[8],len);
+                log_line("BT10F3: ATT RX opcode=%02x length=%d",pkt[8],len);
                 if (pkt[8]==1 && len==5 && pkt[9]==0x10) {
-                    log_line("BT10F2: ATT error=%02x services=%d Nintendo=%d",pkt[12],count,found);
+                    log_line("BT10F3: ATT error=%02x services=%d Nintendo=%d",pkt[12],count,found);
                     return pkt[12]==0x0a && found;
                 }
                 if (pkt[8]!=0x11 || len<2) continue;
@@ -692,18 +692,18 @@ static int gatt_probe(usb_ctx *c, unsigned handle)
                     unsigned first=le16(pkt+off), finish=le16(pkt+off+2);
                     if (first<start || finish<first || (last && first<=last)) return 0;
                     last=finish; count++;
-                    log_line("BT10F2: service %04x-%04x UUID bytes=%d",first,finish,size-4);
+                    log_line("BT10F3: service %04x-%04x UUID bytes=%d",first,finish,size-4);
                     if (size==20 && !memcmp(pkt+off+4,uuid,16)) {
-                        found=1; log_line("BT10F2: Nintendo proprietary service verified");
+                        found=1; log_line("BT10F3: Nintendo proprietary service verified");
                     }
                 }
                 start=last+1; got=1; break;
             }
             keep_reads_pending(c); usleep(1000);
         }
-        if (!got) { log_line("BT10F2: ATT response timeout"); return 0; }
+        if (!got) { log_line("BT10F3: ATT response timeout"); return 0; }
     }
-    log_line("BT10F2: services=%d Nintendo=%d",count,found);
+    log_line("BT10F3: services=%d Nintendo=%d",count,found);
     return found && start>0xffff;
 }
 
@@ -962,12 +962,12 @@ int hci_usb_probe(int function, int route)
             if (len<2 || off+len>cfg_len) break;
             if (d[1]==4 && len>=9) { iface=d[2]; alt=d[3]; }
             if (d[1]==5 && len>=7) {
-                log_line("BT10F2: iface=%d alt=%d endpoint=%02x type=%u mps=%u",iface,alt,(unsigned)d[2],(unsigned)(d[3]&3),le16(d+4));
+                log_line("BT10F3: iface=%d alt=%d endpoint=%02x type=%u mps=%u",iface,alt,(unsigned)d[2],(unsigned)(d[3]&3),le16(d+4));
                 if (iface==0 && alt==0 && d[2]==0x02 && (d[3]&3)==2) matched=1;
             }
             off+=len;
         }
-        if (!matched) { log_line("BT10F2: no verified bulk OUT 02; aborting GATT test"); goto finish; }
+        if (!matched) { log_line("BT10F3: no verified bulk OUT 02; aborting GATT test"); goto finish; }
         c->ep_acl_out=0x02;
         c->out_idx=X_ACL_OUT;
         c->ep[X_ACL_OUT].flags=USB_FS_FLAG_FORCE_SHORT;
@@ -983,7 +983,7 @@ int hci_usb_probe(int function, int route)
             c->n_acl++;
         }
         if (!c->n_acl) goto finish;
-        log_line("BT10F2: event reads=%d ACL reads=%d OUT=%02x",c->n_event,c->n_acl,c->ep_acl_out);
+        log_line("BT10F3: event reads=%d ACL reads=%d OUT=%02x",c->n_event,c->n_acl,c->ep_acl_out);
     } else log_line("BT10C: opened %d event reads; no ACL reads or writes", c->n_event);
     if (!c->n_event) goto finish;
     keep_reads_pending(c);
