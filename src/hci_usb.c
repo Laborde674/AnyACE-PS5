@@ -669,7 +669,7 @@ static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi
         log_line("BT10F3: ATT service request start=%04x",start);
         log_line("BT10F3: TX %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",req[0],req[1],req[2],req[3],req[4],req[5],req[6],req[7],req[8],req[9],req[10],req[11],req[12],req[13],req[14]);
         if (!op_acl_send(c,req,sizeof req)) break;
-        end=now_ms()+5000;
+        end=now_ms()+8000;
         while (now_ms()<end && !c->dead && !got) {
             reap(c);
             {
@@ -710,7 +710,8 @@ static int gatt_services(usb_ctx *c, unsigned handle, unsigned *lo, unsigned *hi
                     last=finish; count++;
                     log_line("BT10F3: service %04x-%04x UUID bytes=%d",first,finish,size-4);
                     if (size==20 && !memcmp(pkt+off+4,uuid,16)) {
-                        found=1; *lo=first; *hi=finish; log_line("BT10F3: Nintendo proprietary service verified");
+                        found=1; *lo=first; *hi=finish; log_line("BT10F44: Nintendo service verified; proceeding directly to characteristics");
+                        return 1;
                     }
                 }
                 start=last+1; got=1; break;
@@ -739,11 +740,16 @@ static int gatt_attributes(usb_ctx *c, unsigned handle, unsigned lo, unsigned hi
         if (!info) put16(req+13,0x2803);
         log_line("BT10F4: %s request %04x-%04x",info?"attribute":"characteristic",start,hi);
         if (!op_acl_send(c,req,plen+8)) return 0;
-        end=now_ms()+5000;
+        end=now_ms()+8000;
         while (now_ms()<end && !c->dead && !got) {
             unsigned char ev[HCI_PKT_MAX];
             reap(c);
-            while (ring_get(&c->events,ev,sizeof ev)>0) { }
+            while ((n=ring_get(&c->events,ev,sizeof ev))>0) {
+                if (n>=6 && ev[0]==0x05 && ev[2]==0 && (le16(ev+3)&0xfff)==handle) {
+                    log_line("BT10F44: target disconnected during discovery reason=%02x",ev[5]);
+                    return 0;
+                }
+            }
             while ((n=ring_get(&c->acl,pkt,sizeof pkt))>0) {
                 int len,size,off;
                 unsigned last=0;
